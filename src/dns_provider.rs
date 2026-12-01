@@ -382,10 +382,20 @@ mod tests {
         assert_eq!(p.auth_header(), "Bearer tok-123");
     }
 
-    /// Write an executable stub script that records its action and
-    /// environment to `out`, exiting with `code`.
-    fn stub_hook(dir: &std::path::Path, code: i32) -> String {
-        use std::os::unix::fs::PermissionsExt as _;
+    /// A provider running a stub script that records its action and
+    /// environment to `out`, exiting with `code`.  `args` follow the
+    /// script, so the first of them is the script's `$1`.
+    ///
+    /// The script runs as `/bin/sh <script>` rather than being exec'd
+    /// itself: a sibling test thread that forks while the script is
+    /// still open for writing leaks that fd into its child until the
+    /// child's exec, and exec'ing the script in that window fails with
+    /// ETXTBSY.  The shell only reads the file, which is never refused.
+    fn stub_hook(
+        dir: &std::path::Path,
+        code: i32,
+        args: &[&str],
+    ) -> ExecProvider {
         let script = dir.join("hook.sh");
         let out = dir.join("out.txt");
         std::fs::write(
@@ -400,12 +410,9 @@ mod tests {
             ),
         )
         .unwrap();
-        std::fs::set_permissions(
-            &script,
-            std::fs::Permissions::from_mode(0o755),
-        )
-        .unwrap();
-        script.display().to_string()
+        let mut argv = vec![script.display().to_string()];
+        argv.extend(args.iter().map(|a| a.to_string()));
+        ExecProvider { program: "/bin/sh".into(), args: argv }
     }
 
     fn temp_dir(tag: &str) -> std::path::PathBuf {
@@ -419,10 +426,7 @@ mod tests {
     #[tokio::test]
     async fn exec_provider_passes_action_env_and_args() {
         let dir = temp_dir("ok");
-        let p = ExecProvider {
-            program: stub_hook(&dir, 0),
-            args: vec!["positional".into()],
-        };
+        let p = stub_hook(&dir, 0, &["positional"]);
         p.set_txt("_acme-challenge.example.com", "v1").await.unwrap();
         p.clear_txt("_acme-challenge.example.com", "v1").await.unwrap();
         let out =
@@ -441,7 +445,7 @@ mod tests {
     #[tokio::test]
     async fn exec_provider_maps_nonzero_exit_to_error() {
         let dir = temp_dir("fail");
-        let p = ExecProvider { program: stub_hook(&dir, 3), args: vec![] };
+        let p = stub_hook(&dir, 3, &[]);
         let err = p
             .set_txt("f", "v")
             .await
