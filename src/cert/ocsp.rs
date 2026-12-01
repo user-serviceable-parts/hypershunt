@@ -254,7 +254,7 @@ pub async fn fetch_staple(
 
 /// SHA-1 helper.
 fn sha1(data: &[u8]) -> [u8; 20] {
-    Sha1::digest(data)
+    Sha1::digest(scytale::Context::default(), data)
 }
 
 /// Construct an rasn ObjectIdentifier from a slice of arcs.
@@ -284,7 +284,7 @@ fn staple_cache_path(
     leaf_der: &[u8],
 ) -> PathBuf {
     use scytale::hash::{Hash as _, sha2::Sha256};
-    let digest = Sha256::digest(leaf_der);
+    let digest = Sha256::digest(scytale::Context::default(), leaf_der);
     let mut name = String::with_capacity(64 + 4);
     for b in digest.iter() {
         use std::fmt::Write as _;

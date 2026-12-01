@@ -196,7 +196,8 @@ where
     let mut state = State::Header;
     let mut rng = match mode {
         MaskMode::Mask => {
-            Some(CtrDrbg::from_system().map_err(io::Error::other)?)
+            let ctx = scytale::Context::default();
+            Some(CtrDrbg::from_system(ctx).map_err(io::Error::other)?)
         }
         MaskMode::Unmask => None,
     };

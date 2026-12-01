@@ -3084,9 +3084,9 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
 name = "scytale"
-version = "0.10.2"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b115066831bf577d22410b8770ff799811e616b06cfaf3b75ff9bd9635d425aa"
+checksum = "9534eda37f6fe446f68f276c85323103591bea5935b3ac8a998ff04d3803a1b4"
 dependencies = [
  "getrandom 0.4.3",
  "zeroize",

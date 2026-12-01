@@ -32,7 +32,7 @@ impl OidcProvider {
             .as_secs();
 
         // Fast path: cached identity if still within token validity.
-        let key = Sha256::digest(token.as_bytes());
+        let key = Sha256::digest(scytale::Context::default(), token.as_bytes());
         {
             let mut cache =
                 self.bearer_cache.lock().expect("oidc bearer cache mutex");
