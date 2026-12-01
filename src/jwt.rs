@@ -104,17 +104,18 @@ impl JwtManager {
         })?;
         let key_path = key_dir.join("ec-key.pem");
 
-        let mut rng = CtrDrbg::from_system()
+        let ctx = scytale::Context::default();
+        let mut rng = CtrDrbg::from_system(ctx)
             .map_err(|e| anyhow!("seeding jwt random generator: {e}"))?;
         let private_key = if key_path.exists() {
             let pem = std::fs::read(&key_path).map_err(|e| {
                 anyhow!("reading jwt key {}: {e}", key_path.display())
             })?;
-            PrivateKey::try_from_pem(&pem).map_err(|e| {
+            PrivateKey::try_from_pem(ctx, &pem).map_err(|e| {
                 anyhow!("parsing jwt key {}: {e}", key_path.display())
             })?
         } else {
-            let key = PrivateKey::generate(&mut rng)
+            let key = PrivateKey::generate(ctx, &mut rng)
                 .map_err(|e| anyhow!("generating jwt key: {e}"))?;
             let mut pem = [0u8; p256::PEM_SIZE];
             let n = key
@@ -163,7 +164,7 @@ impl JwtManager {
     }
 
     fn validate_token(&self, token: &str) -> JwtResult {
-        let key = Sha256::digest(token.as_bytes());
+        let key = Sha256::digest(scytale::Context::default(), token.as_bytes());
         let now = match now_secs() {
             Some(t) => t,
             None => return JwtResult::Invalid,
@@ -399,7 +400,8 @@ fn compute_kid(key: &PublicKey) -> String {
     // Members must be in alphabetical order (RFC 7638 s.3).
     let thumbprint_input =
         format!(r#"{{"crv":"P-256","kty":"EC","x":"{x}","y":"{y}"}}"#);
-    let hash = Sha256::digest(thumbprint_input.as_bytes());
+    let ctx = scytale::Context::default();
+    let hash = Sha256::digest(ctx, thumbprint_input.as_bytes());
     B64.encode(hash)
 }
 
@@ -516,7 +518,9 @@ mod tests {
         std::fs::write(&path, OPENSSL_PEM).unwrap();
 
         let mgr = test_manager(&tmp);
-        let expected = PublicKey::try_from_pem(OPENSSL_PUBLIC_PEM).unwrap();
+        let ctx = scytale::Context::default();
+        let expected =
+            PublicKey::try_from_pem(ctx, OPENSSL_PUBLIC_PEM).unwrap();
         assert_eq!(
             mgr.private_key.public_key().sec1_bytes(),
             expected.sec1_bytes(),

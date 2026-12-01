@@ -114,7 +114,7 @@ maxminddb  = "0.28"
 zeroize    = "1"
 # ES256 signing, SHA-256 and the CSPRNG.  One pure-Rust crate with
 # two dependencies in place of the p256/sha2/rand_core chain.
-scytale    = "0.10.2"
+scytale    = "0.11.0"
 lru        = "0.18"
 # RFC 7231 HTTP-date parsing/formatting for the response cache
 # (Date / Expires / Last-Modified / If-Modified-Since).  Already in

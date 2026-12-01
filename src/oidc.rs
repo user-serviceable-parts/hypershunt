@@ -1520,11 +1520,14 @@ pub(crate) mod tests {
             > = std::sync::OnceLock::new();
             let signing_key = RSA_KEY
                 .get_or_init(|| {
+                    let ctx = scytale::Context::default();
                     let mut rng =
-                        scytale::random::CtrDrbg::from_system().unwrap();
+                        scytale::random::CtrDrbg::from_system(ctx).unwrap();
                     Arc::new(
                         scytale::sig::rsa::PrivateKey::generate(
-                            &mut rng, 2048,
+                            ctx,
+                            &mut rng,
+                            2048,
                         )
                         .unwrap(),
                     )
@@ -2043,7 +2046,10 @@ pub(crate) mod tests {
         let p = provider_for_store(Duration::from_secs(60));
         let token = "anything";
         let key: [u8; 32] =
-            scytale::hash::sha2::Sha256::digest(token.as_bytes());
+            scytale::hash::sha2::Sha256::digest(
+                scytale::Context::default(),
+                token.as_bytes(),
+            );
         let id = Identity {
             username: "alice".into(),
             groups: vec!["devs".into()],
@@ -2070,7 +2076,10 @@ pub(crate) mod tests {
         let p = provider_for_store(Duration::from_secs(60));
         let token = "anything";
         let key: [u8; 32] =
-            scytale::hash::sha2::Sha256::digest(token.as_bytes());
+            scytale::hash::sha2::Sha256::digest(
+                scytale::Context::default(),
+                token.as_bytes(),
+            );
         p.bearer_cache.lock().expect("oidc bearer cache mutex").put(
             key,
             BearerCacheEntry {

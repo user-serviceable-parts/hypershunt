@@ -36,7 +36,7 @@ fn compute_ws_accept(key: &HeaderValue) -> Option<HeaderValue> {
     use base64::Engine as _;
     use scytale::hash::{Hash as _, sha1::Sha1};
     let key_str = key.to_str().ok()?;
-    let mut hasher = Sha1::new();
+    let mut hasher = Sha1::new(scytale::Context::default());
     hasher.update(key_str.as_bytes());
     hasher.update(WS_GUID.as_bytes());
     let digest = hasher.finalize();
