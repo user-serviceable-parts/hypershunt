@@ -690,7 +690,7 @@ Check what a listener negotiates with OpenSSL 3.5 or later:
 openssl s_client -connect example.com:443 -groups MLKEM1024
 ```
 
-The profile is not yet available on `udp://` (HTTP/3) listeners.
+The profile applies to `udp://` (HTTP/3) listeners in the same way.
 The full tables are under
 [`crypto-profile`](reference.md#crypto-profile).
 

@@ -1382,6 +1382,7 @@ dependencies = [
  "pam-client2",
  "pwhash",
  "quinn",
+ "quinn-proto",
  "rasn",
  "rasn-ocsp",
  "rasn-pkix",
@@ -1393,6 +1394,7 @@ dependencies = [
  "scytale",
  "serde",
  "serde_json",
+ "socket2",
  "tempfile",
  "time",
  "tokio",
@@ -2526,7 +2528,6 @@ version = "0.11.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0e750cca55fe4f0439a15d0bb529da9651e79993e8e72c61a899a36d462befbe"
 dependencies = [
- "aws-lc-rs",
  "bytes",
  "getrandom 0.4.3",
  "lru-slab",

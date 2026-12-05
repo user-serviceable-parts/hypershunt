@@ -20,10 +20,15 @@
 // existing shell assertion helpers can wrap it the same way.
 
 use bytes::Buf;
-// quinn's TLS binding is on rustls 0.23; see `rustls023` in Cargo.toml.
-use rustls023 as rustls;
 use std::sync::Arc;
 use std::time::Duration;
+
+// The server's own QUIC TLS binding, so the client exercises the
+// same code.  An example cannot reach into the binary crate, and the
+// file is written to stand alone for this reason.
+#[allow(dead_code)]
+#[path = "../src/quic_tls.rs"]
+mod quic_tls;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> std::process::ExitCode {
@@ -119,27 +124,23 @@ async fn do_request(opts: &Opts) -> Result<u8, String> {
     // Build a rustls ClientConfig with `h3` ALPN.  Either webpki
     // roots (default) or the permissive skip-verify path for tests
     // against self-signed listeners.
-    rustls::crypto::aws_lc_rs::default_provider()
-        .install_default()
-        .ok();
-
-    let mut crypto = if opts.skip_verify {
-        rustls::ClientConfig::builder()
+    let builder = rustls::ClientConfig::builder(Arc::new(
+        rustls_scytale::DEFAULT_PROVIDER,
+    ));
+    let crypto = if opts.skip_verify {
+        builder
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(SkipVerify))
             .with_no_client_auth()
     } else {
         let mut roots = rustls::RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        rustls::ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth()
+        builder.with_root_certificates(roots).with_no_client_auth()
     };
-    crypto.alpn_protocols = vec![b"h3".to_vec()];
-    let quic_cfg =
-        quinn::crypto::rustls::QuicClientConfig::try_from(crypto)
-            .map_err(|e| format!("rustls/quic: {e}"))?;
-    let client_cfg = quinn::ClientConfig::new(Arc::new(quic_cfg));
+    let mut crypto = crypto.map_err(|e| format!("TLS config: {e}"))?;
+    crypto.alpn_protocols = vec![b"h3".to_vec().into()];
+    let client_cfg = quic_tls::client_config(Arc::new(crypto))
+        .map_err(|e| format!("rustls/quic: {e:#}"))?;
 
     // Resolve the URL's authority to a SocketAddr.  Hostnames are
     // looked up via tokio's default resolver; literal IPs short-
@@ -167,8 +168,8 @@ async fn do_request(opts: &Opts) -> Result<u8, String> {
     } else {
         (std::net::Ipv6Addr::UNSPECIFIED, 0).into()
     };
-    let mut endpoint = quinn::Endpoint::client(bind_addr)
-        .map_err(|e| format!("quinn client endpoint: {e}"))?;
+    let mut endpoint = quic_tls::client_endpoint(bind_addr)
+        .map_err(|e| format!("quinn client endpoint: {e:#}"))?;
     endpoint.set_default_client_config(client_cfg);
 
     let conn = endpoint
@@ -248,46 +249,42 @@ struct SkipVerify;
 
 mod skip_verify_impl {
     use super::SkipVerify;
-    use rustls023 as rustls;
     use rustls::client::danger::{
-        HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
+        HandshakeSignatureValid, ServerIdentity, ServerVerifier,
+        SignatureVerificationInput,
     };
-    use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-    use rustls::{DigitallySignedStruct, SignatureScheme};
-    impl ServerCertVerifier for SkipVerify {
-        fn verify_server_cert(
+    use rustls::crypto::{SignatureScheme, VerifiedIdentity};
+    use std::hash::Hasher;
+
+    impl ServerVerifier for SkipVerify {
+        fn verify_identity<'a>(
             &self,
-            _: &CertificateDer<'_>,
-            _: &[CertificateDer<'_>],
-            _: &ServerName<'_>,
-            _: &[u8],
-            _: UnixTime,
-        ) -> Result<ServerCertVerified, rustls::Error> {
-            Ok(ServerCertVerified::assertion())
+            identity: &ServerIdentity<'a, '_>,
+        ) -> Result<VerifiedIdentity<'a>, rustls::Error> {
+            Ok(VerifiedIdentity::assertion(identity.identity.clone()))
         }
         fn verify_tls12_signature(
             &self,
-            _: &[u8],
-            _: &CertificateDer<'_>,
-            _: &DigitallySignedStruct,
+            _: &SignatureVerificationInput<'_>,
         ) -> Result<HandshakeSignatureValid, rustls::Error> {
             Ok(HandshakeSignatureValid::assertion())
         }
         fn verify_tls13_signature(
             &self,
-            _: &[u8],
-            _: &CertificateDer<'_>,
-            _: &DigitallySignedStruct,
+            _: &SignatureVerificationInput<'_>,
         ) -> Result<HandshakeSignatureValid, rustls::Error> {
             Ok(HandshakeSignatureValid::assertion())
         }
         fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-            vec![
-                SignatureScheme::ECDSA_NISTP256_SHA256,
-                SignatureScheme::ED25519,
-                SignatureScheme::RSA_PSS_SHA256,
-                SignatureScheme::RSA_PKCS1_SHA256,
-            ]
+            rustls_scytale::DEFAULT_PROVIDER
+                .signature_verification_algorithms
+                .supported_schemes()
+        }
+        fn request_ocsp_response(&self) -> bool {
+            false
+        }
+        fn hash_config(&self, h: &mut dyn Hasher) {
+            h.write(b"h3get-skip-verify");
         }
     }
 }

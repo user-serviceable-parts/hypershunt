@@ -283,10 +283,10 @@ pub async fn build_quic_listener_future(
     let opts = tls_cfg.options.resolve(&deps.tls_defaults);
     let alpn = cfg.alpn.clone();
     let quic_verifier: Option<
-        Arc<dyn rustls023::server::danger::ClientCertVerifier>,
+        Arc<dyn rustls::server::danger::ClientVerifier>,
     > = match tls_cfg.mtls.as_ref() {
         Some(m) => Some(
-            crate::cert::quic_legacy::build_client_verifier(m).with_context(
+            crate::cert::tls::build_client_verifier(m, &opts).with_context(
                 || {
                     format!(
                         "building mTLS client verifier for QUIC listener \

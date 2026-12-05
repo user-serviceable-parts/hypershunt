@@ -333,10 +333,12 @@ it: naming a suite outside the profile is a configuration error.
 A named [`certificate`](#certificate) is issued under the
 server-level profile, whichever listeners reference it.
 
-The profile is not yet supported on `udp://` (HTTP/3) listeners:
-naming any profile but `"default"` there, or inheriting one from
-the server block, is a configuration error.  Set
-`crypto-profile="default"` on that listener's `tls` node.
+The profile applies to `udp://` (HTTP/3) listeners as it does to
+TCP ones.  QUIC is TLS 1.3 only, so an HTTP/3 listener whose
+`cipher` list names TLS 1.2 suites alone is a configuration error.
+QUIC's Initial packets are protected with AES-128-GCM under every
+profile, as RFC 9001 requires; their keys are public by design and
+the handshake they carry negotiates the profile's suite.
 
 **Default:** `"default"`.
 **See also:** [`cipher`](#cipher), [`min-version`](#min-version).

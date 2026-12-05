@@ -21,10 +21,9 @@ seamless binary upgrades with zero dropped connections), and
 batteries-included authentication — OIDC single sign-on, JWT sessions,
 PAM/LDAP/htpasswd — with no separate auth proxy to deploy.
 
-**Post-quantum first.** Every TLS listener over TCP prefers
+**Post-quantum first.** Every TLS and HTTP/3 listener prefers
 ML-KEM-1024 key exchange and the post-quantum hybrids before any
-classical curve,
-with nothing to configure. The default is tuned for interoperability;
+classical curve, with nothing to configure. The default is tuned for interoperability;
 one property makes it follow NSA's CNSA 2.0 advisory strictly. See
 [Post-quantum TLS](#post-quantum-tls).
 
@@ -64,7 +63,7 @@ ephemeral self-signed certificate), then walk through the
 ## Post-quantum TLS
 
 hypershunt is post-quantum first. Out of the box, every TLS listener
-over TCP (HTTPS and TLS stream proxies) prefers ML-KEM-1024 key
+(HTTPS, HTTP/3 and TLS stream proxies) prefers ML-KEM-1024 key
 exchange, falls back to the post-quantum hybrids (SECP384R1MLKEM1024,
 X25519MLKEM768) before any classical curve, and can serve and verify
 ML-DSA certificates. Traffic recorded today is protected against a
@@ -94,7 +93,8 @@ profile. `"cnsa2"` needs an ML-DSA-87 certificate chain, which public
 CAs do not issue yet. See
 [`crypto-profile`](docs/reference.md#crypto-profile) for the details.
 
-TLS on these listeners runs on
+TLS and QUIC on these listeners, and on connections to HTTP/3
+upstreams, run on
 [scytale](https://github.com/user-serviceable-parts/scytale), a
 pure-Rust cryptography library. It is not FIPS validated.
 

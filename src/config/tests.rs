@@ -1763,7 +1763,7 @@ fn acme_with_cnsa2_is_error() {
 }
 
 #[test]
-fn crypto_profile_on_http3_listener_is_error_for_now() {
+fn crypto_profile_applies_to_http3_listeners() {
     let parse = |server: &str, tls: &str| {
         Config::parse(&format!(
             r#"
@@ -1781,19 +1781,37 @@ fn crypto_profile_on_http3_listener_is_error_for_now() {
             "#
         ))
     };
-    for (server, tls) in [
-        ("", r#"crypto-profile="cnsa""#),
-        (r#"crypto-profile="cnsa""#, ""),
-    ] {
-        let err = parse(server, tls).unwrap_err().to_string();
-        assert!(err.contains("not yet supported on udp://"), "{err}");
-    }
-    // The default profile, named or not, and a listener that opts
-    // back out of a server-wide CNSA profile, are fine.
     parse("", "").unwrap();
-    parse("", r#"crypto-profile="default""#).unwrap();
-    parse(r#"crypto-profile="cnsa""#, r#"crypto-profile="default""#)
-        .unwrap();
+    for profile in ["default", "cnsa", "cnsa2"] {
+        let prop = format!(r#"crypto-profile="{profile}""#);
+        parse("", &prop).unwrap();
+        parse(&prop, "").unwrap();
+    }
+}
+
+#[test]
+fn http3_listener_needs_a_tls13_cipher() {
+    let parse = |cipher: &str| {
+        Config::parse(&format!(
+            r#"
+            listener "udp://[::]:443" {{
+                tls "self-signed" {{
+                    cipher "{cipher}"
+                }}
+            }}
+            vhost "h" {{
+                location "/" {{
+                    static root="."
+                }}
+            }}
+            "#
+        ))
+    };
+    parse("TLS_AES_256_GCM_SHA384").unwrap();
+    let err = parse("TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("needs a TLS 1.3 cipher suite"), "{err}");
 }
 
 #[test]

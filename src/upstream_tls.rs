@@ -7,8 +7,10 @@
 
 use crate::config::UpstreamTlsConfig;
 use anyhow::Context;
-// Upstream TLS still runs on rustls 0.23: its consumers (hyper-rustls,
-// tokio-rustls connectors, quinn) have no rustls 0.24 release.
+// Upstream TLS over TCP still runs on rustls 0.23: its consumers
+// (hyper-rustls, tokio-rustls connectors) have no rustls 0.24
+// release.  HTTP/3 upstreams are on 0.24 (`::rustls`) already, so
+// the same settings are built twice until TCP follows.
 use rustls023 as rustls;
 use rustls::pki_types::ServerName;
 use std::sync::Arc;
@@ -20,6 +22,8 @@ use std::sync::Arc;
 #[derive(Clone, Debug)]
 pub struct UpstreamTls {
     pub config: Arc<rustls::ClientConfig>,
+    /// The same trust settings for an HTTP/3 upstream.
+    pub quic_config: Arc<::rustls::ClientConfig>,
     pub server_name: Option<ServerName<'static>>,
 }
 
@@ -73,8 +77,38 @@ pub fn build_upstream_tls(
         .transpose()?;
     Ok(UpstreamTls {
         config: Arc::new(config),
+        quic_config: Arc::new(build_quic_config(cfg)?),
         server_name,
     })
+}
+
+/// `cfg` as a rustls 0.24 client configuration, on the default
+/// (interoperable, post-quantum first) provider: what an upstream
+/// supports is not ours to restrict.
+fn build_quic_config(
+    cfg: &UpstreamTlsConfig,
+) -> anyhow::Result<::rustls::ClientConfig> {
+    let builder = ::rustls::ClientConfig::builder(Arc::new(
+        rustls_scytale::DEFAULT_PROVIDER,
+    ));
+    let config = if cfg.skip_verify {
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(SkipVerification))
+            .with_no_client_auth()
+    } else {
+        let mut roots = ::rustls::RootCertStore::empty();
+        match &cfg.ca_file {
+            // Both rustls versions share one `pki_types`, so the
+            // anchors parsed for 0.23 are the anchors here.
+            Some(path) => roots.roots = load_ca_bundle(path)?.roots,
+            None => {
+                roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned())
+            }
+        }
+        builder.with_root_certificates(roots).with_no_client_auth()
+    };
+    config.context("building upstream TLS client configuration")
 }
 
 /// Read a PEM bundle into a root store.  A bundle that yields no
@@ -143,6 +177,55 @@ mod skip_verify_impl {
             rustls::crypto::aws_lc_rs::default_provider()
                 .signature_verification_algorithms
                 .supported_schemes()
+        }
+    }
+}
+
+/// `SkipServerVerification` for rustls 0.24: accepts any server
+/// certificate.  Reached only through `tls skip-verify=#true`.
+#[derive(Debug)]
+pub(crate) struct SkipVerification;
+
+mod skip_verification_impl {
+    use super::SkipVerification;
+    use ::rustls::client::danger::{
+        HandshakeSignatureValid, ServerIdentity, ServerVerifier,
+        SignatureVerificationInput,
+    };
+    use ::rustls::crypto::{SignatureScheme, VerifiedIdentity};
+    use std::hash::Hasher;
+
+    impl ServerVerifier for SkipVerification {
+        fn verify_identity<'a>(
+            &self,
+            identity: &ServerIdentity<'a, '_>,
+        ) -> Result<VerifiedIdentity<'a>, ::rustls::Error> {
+            Ok(VerifiedIdentity::assertion(identity.identity.clone()))
+        }
+        fn verify_tls12_signature(
+            &self,
+            _: &SignatureVerificationInput<'_>,
+        ) -> Result<HandshakeSignatureValid, ::rustls::Error> {
+            Ok(HandshakeSignatureValid::assertion())
+        }
+        fn verify_tls13_signature(
+            &self,
+            _: &SignatureVerificationInput<'_>,
+        ) -> Result<HandshakeSignatureValid, ::rustls::Error> {
+            Ok(HandshakeSignatureValid::assertion())
+        }
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            rustls_scytale::DEFAULT_PROVIDER
+                .signature_verification_algorithms
+                .supported_schemes()
+        }
+        fn request_ocsp_response(&self) -> bool {
+            false
+        }
+        // Feeds the session-cache key: sessions made without
+        // verification must not be resumed by a config that verifies.
+        fn hash_config(&self, h: &mut dyn Hasher) {
+            h.write(b"hypershunt-skip-verification");
         }
     }
 }
