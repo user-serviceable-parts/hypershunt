@@ -37,7 +37,7 @@ pub async fn run_quic(
     opts: crate::config::TlsOptions,
     alpn: Option<Vec<String>>,
     client_verifier: Option<
-        Arc<dyn rustls023::server::danger::ClientCertVerifier>,
+        Arc<dyn rustls::server::danger::ClientVerifier>,
     >,
     shutdown: watch::Receiver<bool>,
     stop_accept: watch::Receiver<bool>,
@@ -85,12 +85,12 @@ async fn run_quic_inner(
     opts: crate::config::TlsOptions,
     alpn: Option<Vec<String>>,
     client_verifier: Option<
-        Arc<dyn rustls023::server::danger::ClientCertVerifier>,
+        Arc<dyn rustls::server::danger::ClientVerifier>,
     >,
     mut shutdown: watch::Receiver<bool>,
     mut stop_accept: watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
-    use crate::cert::quic_legacy::build_quic_server_config;
+    use crate::cert::tls::build_quic_server_config;
 
     let lmetrics = state.load().metrics.listener(&name);
 
@@ -109,7 +109,7 @@ async fn run_quic_inner(
     let runtime = quinn::default_runtime()
         .ok_or_else(|| anyhow!("no tokio runtime for quinn endpoint"))?;
     let endpoint = quinn::Endpoint::new(
-        quinn::EndpointConfig::default(),
+        crate::quic_tls::endpoint_config()?,
         Some(initial),
         udp,
         runtime,

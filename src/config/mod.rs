@@ -1566,24 +1566,22 @@ impl Config {
             let Some(t) = &l.tls else { continue };
             let at = loc(name, l.line);
             let opts = t.options.resolve(&self.server.tls_defaults);
-            crate::cert::provider::build_provider(&opts)
+            let provider = crate::cert::provider::build_provider(&opts)
                 .with_context(|| format!("{at}listener tls options"))?;
             if opts.crypto_profile == Some(CryptoProfile::Cnsa2)
                 && is_acme(&t.cert)
             {
                 bail!("{at}{ACME_CNSA2}");
             }
-            // HTTP/3 still runs on the previous TLS stack, which
-            // knows none of the CNSA providers.  Refusing is better
-            // than a listener that looks restricted and is not.
+            // QUIC is TLS 1.3 only.  `cipher` children that name
+            // TLS 1.2 suites alone are fine on TCP and leave an
+            // HTTP/3 listener with nothing to negotiate.
             if l.bind.kind == SocketKind::UdpDgram
-                && opts.crypto_profile.unwrap_or_default()
-                    != CryptoProfile::Default
+                && provider.tls13_cipher_suites.is_empty()
             {
                 bail!(
-                    "{at}crypto-profile is not yet supported on udp:// \
-                     (HTTP/3) listeners; set crypto-profile=\"default\" \
-                     on this listener's tls node"
+                    "{at}a udp:// (HTTP/3) listener needs a TLS 1.3 \
+                     cipher suite; its tls options list none"
                 );
             }
         }

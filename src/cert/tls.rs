@@ -427,11 +427,108 @@ pub fn make_acceptor_from_refs_with_alpn(
     )
 }
 
+/// The TLS half of an HTTP/3 listener's configuration: the same
+/// provider, certificate and client verification as a TCP listener
+/// with these options, so `crypto-profile` means the same on both.
+fn make_quic_rustls_config(
+    pair: &CertPair,
+    opts: &TlsOptions,
+    alpn: Option<&[String]>,
+    transport: Option<&crate::config::QuicTransport>,
+    client_verifier: Option<Arc<dyn ClientVerifier>>,
+) -> anyhow::Result<ServerConfig> {
+    // TLS-ALPN-01 is validated over TCP; a QUIC listener sharing the
+    // certificate has no challenge to answer.
+    let pair = CertPair {
+        chain: pair.chain.clone(),
+        key: clone_key(&pair.key),
+        alpn_store: None,
+        ocsp: pair.ocsp.clone(),
+    };
+    // QUIC defaults to advertising only `h3`; HTTP/1.1 and h2 are
+    // TCP-only ALPNs.  An explicit override on the listener (e.g.
+    // `alpn "h3" "h3-29"` for legacy clients) wins when provided.
+    let h3 = [String::from("h3")];
+    let mut config = make_rustls_server_config(
+        &pair,
+        opts,
+        Some(alpn.unwrap_or(&h3)),
+        client_verifier,
+    )?;
+    // 0-RTT (early data): opt-in via quic-transport.zero-rtt.  Replays
+    // are possible at the application layer, so this is unsafe for any
+    // non-idempotent endpoint.  Operators take responsibility when they
+    // set the flag.
+    //
+    // RFC 9001 section 4.6.1 requires the NewSessionTicket
+    // `max_early_data_size` for QUIC to be exactly `0xFFFFFFFF`; any
+    // other value is a PROTOCOL_VIOLATION on conformant clients.  Real
+    // flow control of 0-RTT bytes happens at the QUIC layer via
+    // `initial_max_data`.
+    if let Some(t) = transport
+        && t.zero_rtt_enabled
+    {
+        config.max_early_data_size = u32::MAX;
+    }
+    Ok(config)
+}
+
+/// Build the `quinn::ServerConfig` for an HTTP/3 listener.
+pub fn build_quic_server_config(
+    pair: &CertPair,
+    opts: &TlsOptions,
+    alpn: Option<&[String]>,
+    transport: Option<&crate::config::QuicTransport>,
+    client_verifier: Option<Arc<dyn ClientVerifier>>,
+) -> anyhow::Result<quinn::ServerConfig> {
+    let tls = make_quic_rustls_config(
+        pair,
+        opts,
+        alpn,
+        transport,
+        client_verifier,
+    )?;
+    let mut server = crate::quic_tls::server_config(Arc::new(tls))
+        .context("building the QUIC TLS configuration")?;
+
+    // Apply the QUIC transport knobs.  Each is optional; unset fields
+    // leave quinn's defaults in place.
+    if let Some(t) = transport {
+        let mut tc = quinn::TransportConfig::default();
+        if let Some(n) = t.max_concurrent_bidi_streams {
+            tc.max_concurrent_bidi_streams(
+                quinn::VarInt::from_u64(n)
+                    .context("max-concurrent-bidi-streams out of range")?,
+            );
+        }
+        if let Some(secs) = t.max_idle_timeout_secs {
+            // 0 disables; quinn rejects > 2^62 so clamp via VarInt.
+            let dur = std::time::Duration::from_secs(secs);
+            let it: quinn::IdleTimeout =
+                dur.try_into().context("max-idle-timeout out of range")?;
+            tc.max_idle_timeout(Some(it));
+        }
+        if let Some(secs) = t.keep_alive_interval_secs {
+            tc.keep_alive_interval(if secs == 0 {
+                None
+            } else {
+                Some(std::time::Duration::from_secs(secs))
+            });
+        }
+        server.transport_config(Arc::new(tc));
+        if let Some(secs) = t.retry_token_lifetime_secs {
+            server
+                .retry_token_lifetime(std::time::Duration::from_secs(secs));
+        }
+    }
+    Ok(server)
+}
+
 /// Clone a `PrivateKeyDer` by round-tripping its raw DER bytes, working
 /// around the fact that `rustls::pki_types::PrivateKeyDer` does not
 /// implement `Clone` (its variants wrap secret material that must be
 /// cloned explicitly).  Used when the same key is needed by both the
-/// rustls TLS acceptor and a `quinn::crypto::rustls::QuicServerConfig`.
+/// rustls TLS acceptor and the QUIC server configuration.
 pub fn clone_key(key: &PrivateKeyDer<'static>) -> PrivateKeyDer<'static> {
     use rustls::pki_types::{
         PrivatePkcs1KeyDer, PrivatePkcs8KeyDer, PrivateSec1KeyDer,
@@ -527,6 +624,70 @@ mod tests {
     use rustls::pki_types::ServerName;
     use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 
+    /// When 0-RTT is enabled on the QUIC listener, the rustls
+    /// NewSessionTicket `max_early_data_size` MUST be `0xFFFFFFFF`.
+    /// Any other value is a PROTOCOL_VIOLATION on conformant clients
+    /// per RFC 9001 section 4.6.1; flow control of 0-RTT bytes happens
+    /// at the QUIC layer (`initial_max_data`), not at the TLS layer.
+    #[test]
+    fn quic_zero_rtt_uses_rfc9001_sentinel_value() {
+        let pair = build_self_signed_pair(CryptoProfile::Default).unwrap();
+        let transport = crate::config::QuicTransport {
+            zero_rtt_enabled: true,
+            ..Default::default()
+        };
+        let cfg = make_quic_rustls_config(
+            &pair,
+            &TlsOptions::default(),
+            None,
+            Some(&transport),
+            None,
+        )
+        .unwrap();
+        assert_eq!(cfg.max_early_data_size, u32::MAX);
+    }
+
+    /// With 0-RTT disabled (the default), the rustls
+    /// `max_early_data_size` stays at its default of 0: the TLS
+    /// stack will reject any early_data extension from the client.
+    #[test]
+    fn quic_zero_rtt_disabled_leaves_default_zero() {
+        let pair = build_self_signed_pair(CryptoProfile::Default).unwrap();
+        let opts = TlsOptions::default();
+        let transport = crate::config::QuicTransport::default();
+        let cfg = make_quic_rustls_config(
+            &pair,
+            &opts,
+            None,
+            Some(&transport),
+            None,
+        )
+        .unwrap();
+        assert_eq!(cfg.max_early_data_size, 0);
+        let cfg =
+            make_quic_rustls_config(&pair, &opts, None, None, None).unwrap();
+        assert_eq!(cfg.max_early_data_size, 0);
+    }
+
+    /// HTTP/3 offers `h3` unless the listener says otherwise, and
+    /// never the TCP protocols.
+    #[test]
+    fn quic_alpn_defaults_to_h3() {
+        let pair = build_self_signed_pair(CryptoProfile::Default).unwrap();
+        let opts = TlsOptions::default();
+        let alpn = |list: Option<&[String]>| -> Vec<Vec<u8>> {
+            make_quic_rustls_config(&pair, &opts, list, None, None)
+                .unwrap()
+                .alpn_protocols
+                .iter()
+                .map(|p| p.as_ref().to_vec())
+                .collect()
+        };
+        assert_eq!(alpn(None), [b"h3".to_vec()]);
+        let custom = ["h3".to_owned(), "h3-29".to_owned()];
+        assert_eq!(alpn(Some(&custom)), [b"h3".to_vec(), b"h3-29".to_vec()]);
+    }
+
     fn install_provider() {
         crate::test::install_crypto_provider();
     }
@@ -597,6 +758,268 @@ mod tests {
             kx_groups: groups.into(),
             ..rustls_scytale::DEFAULT_PROVIDER
         }
+    }
+
+    // -- HTTP/3 ------------------------------------------------------
+
+    use crate::quic_tls::{self, HandshakeData};
+
+    /// What both ends of a finished QUIC handshake report, and the
+    /// certificate chain the client was shown.
+    struct QuicOutcome {
+        server: HandshakeData,
+        client: HandshakeData,
+        peer_chain: Vec<CertificateDer<'static>>,
+        exporters_agree: bool,
+    }
+
+    fn handshake_data(conn: &quinn::Connection) -> HandshakeData {
+        *conn
+            .handshake_data()
+            .expect("handshake data")
+            .downcast::<HandshakeData>()
+            .expect("our HandshakeData")
+    }
+
+    /// A real quinn server under `opts` and a real quinn client on
+    /// `provider`, over loopback.  With `retry`, the server answers
+    /// the first Initial with a Retry, so the client has to check the
+    /// Retry's tag and the server its own address-validation token.
+    async fn quic_handshake(
+        opts: &TlsOptions,
+        provider: CryptoProvider,
+        retry: bool,
+    ) -> Result<QuicOutcome, String> {
+        let pair =
+            build_self_signed_pair(opts.crypto_profile.unwrap_or_default())
+                .unwrap();
+        let server_cfg =
+            build_quic_server_config(&pair, opts, None, None, None).unwrap();
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = socket.local_addr().unwrap();
+        let server = quinn::Endpoint::new(
+            quic_tls::endpoint_config().unwrap(),
+            Some(server_cfg),
+            socket,
+            quinn::default_runtime().unwrap(),
+        )
+        .unwrap();
+        let accept = tokio::spawn(async move {
+            loop {
+                let incoming = server.accept().await?;
+                if retry && !incoming.remote_address_validated() {
+                    incoming.retry().unwrap();
+                    continue;
+                }
+                let conn = incoming.await.ok()?;
+                let mut exported = [0u8; 32];
+                conn.export_keying_material(&mut exported, b"test", b"ctx")
+                    .unwrap();
+                // Hold the connection until the client has looked.
+                let closed = conn.clone();
+                tokio::spawn(async move { closed.closed().await });
+                return Some((handshake_data(&conn), exported, conn));
+            }
+        });
+
+        let mut tls = (*client(provider, &pair)).clone();
+        tls.alpn_protocols = vec![alpn_protocol("h3")];
+        let mut endpoint =
+            quic_tls::client_endpoint("127.0.0.1:0".parse().unwrap()).unwrap();
+        endpoint.set_default_client_config(
+            quic_tls::client_config(Arc::new(tls)).unwrap(),
+        );
+        let connecting =
+            endpoint.connect(addr, "localhost").map_err(|e| e.to_string())?;
+        let conn = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            connecting,
+        )
+        .await
+        .map_err(|_| "handshake timed out".to_owned())?
+        .map_err(|e| e.to_string())?;
+        let (server, server_exported, _held) =
+            accept.await.unwrap().ok_or("server saw no connection")?;
+        let mut exported = [0u8; 32];
+        conn.export_keying_material(&mut exported, b"test", b"ctx")
+            .unwrap();
+        let peer_chain = *conn
+            .peer_identity()
+            .expect("server identity")
+            .downcast::<Vec<CertificateDer<'static>>>()
+            .expect("a certificate chain");
+        Ok(QuicOutcome {
+            server,
+            client: handshake_data(&conn),
+            peer_chain,
+            exporters_agree: exported == server_exported,
+        })
+    }
+
+    #[tokio::test]
+    async fn quic_default_profile_is_post_quantum() {
+        let opts = TlsOptions::default();
+        let out =
+            quic_handshake(&opts, rustls_scytale::DEFAULT_PROVIDER, false)
+                .await
+                .unwrap();
+        // The two ends agree, but for the name only a server is told.
+        assert_eq!(
+            out.server,
+            HandshakeData {
+                server_name: Some("localhost".to_owned()),
+                ..out.client.clone()
+            }
+        );
+        assert_eq!(out.client.server_name, None);
+        assert_eq!(out.server.protocol.as_deref(), Some(&b"h3"[..]));
+        assert_eq!(out.server.server_name.as_deref(), Some("localhost"));
+        assert_eq!(
+            format!("{:?}", out.server.key_exchange_group.unwrap()),
+            "MLKEM1024"
+        );
+        assert_eq!(
+            format!("{:?}", out.server.cipher_suite.unwrap()),
+            "TLS13_AES_256_GCM_SHA384"
+        );
+        assert_eq!(out.peer_chain.len(), 1);
+        assert!(out.exporters_agree);
+    }
+
+    #[tokio::test]
+    async fn quic_default_profile_serves_a_classical_only_client() {
+        let out = quic_handshake(
+            &TlsOptions::default(),
+            with_groups(vec![rustls_scytale::kx_group::X25519]),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            format!("{:?}", out.server.key_exchange_group.unwrap()),
+            "X25519"
+        );
+    }
+
+    /// CNSA 2.0 over QUIC: ML-KEM-1024, AES-256, an ML-DSA-87
+    /// certificate, although the Initial packets that carry the
+    /// handshake are AES-128 by the RFC's rule.
+    #[tokio::test]
+    async fn quic_cnsa2_handshake() {
+        let out = quic_handshake(
+            &profile_opts(CryptoProfile::Cnsa2),
+            rustls_scytale::DEFAULT_PROVIDER,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            format!("{:?}", out.server.key_exchange_group.unwrap()),
+            "MLKEM1024"
+        );
+        assert_eq!(
+            format!("{:?}", out.server.cipher_suite.unwrap()),
+            "TLS13_AES_256_GCM_SHA384"
+        );
+        assert!(out.exporters_agree);
+    }
+
+    #[tokio::test]
+    async fn quic_cnsa2_refuses_a_client_without_mlkem1024() {
+        let err = quic_handshake(
+            &profile_opts(CryptoProfile::Cnsa2),
+            with_groups(vec![
+                rustls_scytale::kx_group::X25519MLKEM768,
+                rustls_scytale::kx_group::SECP384R1,
+            ]),
+            false,
+        )
+        .await
+        .err()
+        .expect("CNSA 2.0 server accepted a non-CNSA group over QUIC");
+        // The TLS alert reaches the client as a QUIC crypto error.
+        assert!(err.contains("cryptographic handshake failed"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn quic_cnsa_falls_back_to_p384_for_a_classical_client() {
+        let out = quic_handshake(
+            &profile_opts(CryptoProfile::Cnsa),
+            with_groups(vec![
+                rustls_scytale::kx_group::X25519,
+                rustls_scytale::kx_group::SECP384R1,
+            ]),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            format!("{:?}", out.server.key_exchange_group.unwrap()),
+            "secp384r1"
+        );
+    }
+
+    /// Retry: the client checks the integrity tag, and the server
+    /// opens the token it sealed with the endpoint's token key.
+    #[tokio::test]
+    async fn quic_handshake_through_a_retry() {
+        for profile in [CryptoProfile::Default, CryptoProfile::Cnsa2] {
+            let out = quic_handshake(
+                &profile_opts(profile),
+                rustls_scytale::DEFAULT_PROVIDER,
+                true,
+            )
+            .await
+            .unwrap();
+            assert!(out.exporters_agree, "{profile}");
+        }
+    }
+
+    /// A client that does not trust the certificate gets nowhere.
+    #[tokio::test]
+    async fn quic_untrusted_server_is_refused() {
+        let other = build_self_signed_pair(CryptoProfile::Default).unwrap();
+        let pair = build_self_signed_pair(CryptoProfile::Default).unwrap();
+        let server_cfg = build_quic_server_config(
+            &pair,
+            &TlsOptions::default(),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = socket.local_addr().unwrap();
+        let server = quinn::Endpoint::new(
+            quic_tls::endpoint_config().unwrap(),
+            Some(server_cfg),
+            socket,
+            quinn::default_runtime().unwrap(),
+        )
+        .unwrap();
+        // quinn answers nothing until the connection is accepted.
+        let accept = tokio::spawn(async move {
+            match server.accept().await {
+                Some(incoming) => incoming.await.is_ok(),
+                None => false,
+            }
+        });
+        let mut tls =
+            (*client(rustls_scytale::DEFAULT_PROVIDER, &other)).clone();
+        tls.alpn_protocols = vec![alpn_protocol("h3")];
+        let mut endpoint =
+            quic_tls::client_endpoint("127.0.0.1:0".parse().unwrap()).unwrap();
+        endpoint.set_default_client_config(
+            quic_tls::client_config(Arc::new(tls)).unwrap(),
+        );
+        let err = endpoint
+            .connect(addr, "localhost")
+            .unwrap()
+            .await
+            .expect_err("an untrusted certificate was accepted");
+        assert!(err.to_string().contains("TLS error"), "{err}");
+        // The client's alert ends the server's handshake too.
+        assert!(!accept.await.unwrap());
     }
 
     // -- self-signed keys -----------------------------------------

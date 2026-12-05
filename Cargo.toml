@@ -71,14 +71,19 @@ bytes              = "1"
 rustls             = { version = "=0.24.0-dev.3", default-features = false, features = ["std", "webpki"] }
 rustls-scytale     = "=0.11.0-dev.3.1"
 # rustls 0.23 stays in the tree for the crates that have no 0.24
-# release yet (quinn, hyper-rustls, instant-acme, ldap3).  Named
+# release yet (hyper-rustls, instant-acme, ldap3).  Named
 # here so the paths not yet ported can build their configs and the
 # process default provider those crates expect can be installed.
 rustls023          = { package = "rustls", version = "0.23", default-features = false, features = ["aws-lc-rs", "std"] }
 # HTTP/3 stack -- unconditional so the packaged binary always serves
 # both TCP (h1/h2) and UDP (h3) listeners; an operator only needs to
 # declare a `udp:` listener in hypershunt.kdl to enable h3.
-quinn              = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
+# quinn without its own TLS or cryptography: `src/quic_tls.rs` binds it
+# to rustls 0.24.  quinn-proto is named for the types that binding
+# needs and quinn does not re-export; socket2 for the client socket.
+quinn              = { version = "0.11", default-features = false, features = ["runtime-tokio"] }
+quinn-proto        = { version = "0.11", default-features = false }
+socket2            = "0.6"
 h3                 = "0.0.8"
 h3-quinn           = "0.0.10"
 tokio-rustls       = "0.26"

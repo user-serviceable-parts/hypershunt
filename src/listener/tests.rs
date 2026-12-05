@@ -1837,20 +1837,23 @@ index-file "index.html";
         // Build the h3 client side.  Self-signed cert => skip verify.
         // ALPN must advertise h3 or the server will reject the handshake.
         crate::test::install_crypto_provider();
-        let mut client_crypto = rustls023::ClientConfig::builder()
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(
-                test_skip_verify::SkipServerVerification::new(),
-            ))
-            .with_no_client_auth();
-        client_crypto.alpn_protocols = vec![b"h3".to_vec()];
-        let client_cfg = quinn::ClientConfig::new(Arc::new(
-            quinn::crypto::rustls::QuicClientConfig::try_from(client_crypto)
-                .unwrap(),
-        ));
+        let mut client_crypto = rustls::ClientConfig::builder(Arc::new(
+            rustls_scytale::DEFAULT_PROVIDER,
+        ))
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(
+            crate::upstream_tls::SkipVerification,
+        ))
+        .with_no_client_auth()
+        .unwrap();
+        client_crypto.alpn_protocols = vec![b"h3".to_vec().into()];
+        let client_cfg =
+            crate::quic_tls::client_config(Arc::new(client_crypto)).unwrap();
 
-        let mut endpoint =
-            quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        let mut endpoint = crate::quic_tls::client_endpoint(
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .unwrap();
         endpoint.set_default_client_config(client_cfg);
 
         // Retry the connect briefly -- run_quic spawns asynchronously
@@ -2613,7 +2616,7 @@ index-file "index.html";
             None,
         )
         .unwrap();
-        let quic_cfg = crate::cert::quic_legacy::build_quic_server_config(
+        let quic_cfg = crate::cert::tls::build_quic_server_config(
             &CertPair {
                 chain: pair.chain,
                 key: crate::cert::tls::clone_key(&pair.key),
@@ -2641,7 +2644,7 @@ index-file "index.html";
         // timeout; the server actively tears the connection down.
         let server_task = tokio::spawn(async move {
             let endpoint = quinn::Endpoint::new(
-                quinn::EndpointConfig::default(),
+                crate::quic_tls::endpoint_config().unwrap(),
                 Some(quic_cfg),
                 server_sock,
                 quinn::default_runtime().unwrap(),
@@ -2774,7 +2777,7 @@ index-file "index.html";
             None,
         )
         .unwrap();
-        let quic_cfg = crate::cert::quic_legacy::build_quic_server_config(
+        let quic_cfg = crate::cert::tls::build_quic_server_config(
             &crate::cert::tls::CertPair {
                 chain: pair.chain,
                 key: crate::cert::tls::clone_key(&pair.key),
@@ -2799,7 +2802,7 @@ index-file "index.html";
         let frames_seen_srv = frames_seen.clone();
         let server_task = tokio::spawn(async move {
             let endpoint = quinn::Endpoint::new(
-                quinn::EndpointConfig::default(),
+                crate::quic_tls::endpoint_config().unwrap(),
                 Some(quic_cfg),
                 server_sock,
                 quinn::default_runtime().unwrap(),
@@ -3015,68 +3018,6 @@ index-file "index.html";
         assert!(inh.take_udp(addr).is_none());
 
         drop(adopted);
-    }
-
-    // Helper module: a rustls verifier that accepts any cert.  Only
-    // used in the http3 round-trip test against our own self-signed
-    // listener; never compiled into the binary.
-    mod test_skip_verify {
-        use rustls023 as rustls;
-        use rustls::client::danger::{
-            HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
-        };
-        use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-        use rustls::{DigitallySignedStruct, SignatureScheme};
-
-        #[derive(Debug)]
-        pub(super) struct SkipServerVerification;
-        impl SkipServerVerification {
-            pub(super) fn new() -> Self {
-                Self
-            }
-        }
-        impl ServerCertVerifier for SkipServerVerification {
-            fn verify_server_cert(
-                &self,
-                _: &CertificateDer<'_>,
-                _: &[CertificateDer<'_>],
-                _: &ServerName<'_>,
-                _: &[u8],
-                _: UnixTime,
-            ) -> Result<ServerCertVerified, rustls::Error> {
-                Ok(ServerCertVerified::assertion())
-            }
-            fn verify_tls12_signature(
-                &self,
-                _: &[u8],
-                _: &CertificateDer<'_>,
-                _: &DigitallySignedStruct,
-            ) -> Result<HandshakeSignatureValid, rustls::Error> {
-                Ok(HandshakeSignatureValid::assertion())
-            }
-            fn verify_tls13_signature(
-                &self,
-                _: &[u8],
-                _: &CertificateDer<'_>,
-                _: &DigitallySignedStruct,
-            ) -> Result<HandshakeSignatureValid, rustls::Error> {
-                Ok(HandshakeSignatureValid::assertion())
-            }
-            fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-                vec![
-                    SignatureScheme::RSA_PSS_SHA256,
-                    SignatureScheme::RSA_PSS_SHA384,
-                    SignatureScheme::RSA_PSS_SHA512,
-                    SignatureScheme::RSA_PKCS1_SHA256,
-                    SignatureScheme::RSA_PKCS1_SHA384,
-                    SignatureScheme::RSA_PKCS1_SHA512,
-                    SignatureScheme::ECDSA_NISTP256_SHA256,
-                    SignatureScheme::ECDSA_NISTP384_SHA384,
-                    SignatureScheme::ECDSA_NISTP521_SHA512,
-                    SignatureScheme::ED25519,
-                ]
-            }
-        }
     }
 
     // A persistent accept() error (fd exhaustion) must pause the loop

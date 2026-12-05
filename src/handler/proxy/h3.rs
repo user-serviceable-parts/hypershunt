@@ -84,7 +84,7 @@ impl H3Client {
         // quinn wants to own its ClientConfig, and it sets the `h3`
         // ALPN below, so the shared config is cloned rather than
         // mutated under everyone else.
-        let crypto = (*tls.config).clone();
+        let crypto = (*tls.quic_config).clone();
         let sni = tls.server_name.as_ref().map(server_name_to_string);
         Self::new_with_crypto(upstream, crypto, sni, pool_idle)
     }
@@ -108,16 +108,13 @@ impl H3Client {
 
     fn new_with_crypto(
         upstream: &Uri,
-        mut crypto: rustls023::ClientConfig,
+        mut crypto: rustls::ClientConfig,
         sni: Option<String>,
         pool_idle: Option<std::time::Duration>,
     ) -> anyhow::Result<Self> {
-        crypto.alpn_protocols = vec![b"h3".to_vec()];
-        let quic_cfg =
-            quinn::crypto::rustls::QuicClientConfig::try_from(crypto)
-                .map_err(|e| anyhow::anyhow!("rustls→quic: {e}"))?;
-        let client_cfg = quinn::ClientConfig::new(Arc::new(quic_cfg));
-        let mut endpoint = quinn::Endpoint::client(
+        crypto.alpn_protocols = vec![b"h3".to_vec().into()];
+        let client_cfg = crate::quic_tls::client_config(Arc::new(crypto))?;
+        let mut endpoint = crate::quic_tls::client_endpoint(
             (std::net::Ipv6Addr::UNSPECIFIED, 0).into(),
         )?;
         endpoint.set_default_client_config(client_cfg);
