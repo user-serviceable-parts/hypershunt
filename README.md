@@ -21,6 +21,13 @@ seamless binary upgrades with zero dropped connections), and
 batteries-included authentication — OIDC single sign-on, JWT sessions,
 PAM/LDAP/htpasswd — with no separate auth proxy to deploy.
 
+**Post-quantum first.** Every TLS listener over TCP prefers
+ML-KEM-1024 key exchange and the post-quantum hybrids before any
+classical curve,
+with nothing to configure. The default is tuned for interoperability;
+one property makes it follow NSA's CNSA 2.0 advisory strictly. See
+[Post-quantum TLS](#post-quantum-tls).
+
 A static site and an API behind automatic TLS is this:
 
 ```kdl
@@ -54,6 +61,43 @@ Open <http://localhost:8080> (or <https://localhost:8443> with the
 ephemeral self-signed certificate), then walk through the
 [Quick start](docs/quickstart.md).
 
+## Post-quantum TLS
+
+hypershunt is post-quantum first. Out of the box, every TLS listener
+over TCP (HTTPS and TLS stream proxies) prefers ML-KEM-1024 key
+exchange, falls back to the post-quantum hybrids (SECP384R1MLKEM1024,
+X25519MLKEM768) before any classical curve, and can serve and verify
+ML-DSA certificates. Traffic recorded today is protected against a
+future quantum computer whenever the client supports it, with nothing
+to configure.
+
+The default is set for interoperability. It puts post-quantum and
+CNSA algorithms first but still completes a handshake with clients
+that have neither, so nothing breaks when you upgrade.
+
+To follow NSA's CNSA 2.0 advisory strictly, set one property:
+
+```kdl
+server {
+    tls-options crypto-profile="cnsa2"
+}
+```
+
+| `crypto-profile` | Accepts |
+| --- | --- |
+| `"default"` | CNSA 2.0 first, then CNSA 1.0, then everything else |
+| `"cnsa"` | CNSA 2.0, then CNSA 1.0; nothing else |
+| `"cnsa2"` | CNSA 2.0 only: TLS 1.3, AES-256-GCM, ML-KEM-1024, ML-DSA-87 |
+
+The strict profiles refuse any client or certificate outside the
+profile. `"cnsa2"` needs an ML-DSA-87 certificate chain, which public
+CAs do not issue yet. See
+[`crypto-profile`](docs/reference.md#crypto-profile) for the details.
+
+TLS on these listeners runs on
+[scytale](https://github.com/user-serviceable-parts/scytale), a
+pure-Rust cryptography library. It is not FIPS validated.
+
 ## Features
 
 - **Serving** --- static files (range, ETag, `try-files`), redirects,
@@ -64,8 +108,9 @@ ephemeral self-signed certificate), then walk through the
   balancing, health checks, retries; FastCGI, SCGI, CGI.
 - **Layer-4 proxy** --- TCP, UDP, and Unix-socket forwarders with
   optional TLS termination.
-- **TLS** --- ACME (HTTP-01, DNS-01, TLS-ALPN-01), file-based PEM,
-  self-signed; OCSP stapling; mTLS with CRLs.
+- **TLS** --- post-quantum key exchange by default; CNSA 2.0 and
+  CNSA 1.0 profiles; ACME (HTTP-01, DNS-01, TLS-ALPN-01), file-based
+  PEM, self-signed; OCSP stapling; mTLS with CRLs.
 - **Auth & access control** --- HTTP Basic (PAM, LDAP, htpasswd),
   JWT sessions, OIDC SSO, firewall-style policy blocks.
 - **Operations** --- compression, structured access logs, status page,
@@ -81,6 +126,8 @@ ephemeral self-signed certificate), then walk through the
 | HTTP/1.1, HTTP/2, HTTP/3 | RFC 9112, RFC 9113, RFC 9114 |
 | WebSocket; extended CONNECT | RFC 6455, RFC 8441 |
 | TLS 1.2 / 1.3            | RFC 5246, RFC 8446 |
+| ML-KEM key exchange; ML-DSA signatures | FIPS 203, FIPS 204 |
+| CNSA 2.0 and CNSA 1.0 TLS profiles | draft-becker-cnsa2-tls-profile, RFC 9151 |
 | ACME (HTTP-01, DNS-01, TLS-ALPN-01) | RFC 8555, RFC 8737 |
 | OCSP stapling            | RFC 6066 §8 |
 | JWT (ES256) / JWS / JWK / JWK thumbprint | RFC 7519, RFC 7515, RFC 7517, RFC 7638 |

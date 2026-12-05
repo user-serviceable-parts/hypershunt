@@ -261,15 +261,85 @@ same property and child surface as a listener-level
 
 ```kdl
 server {
-    tls-options min-version="1.3" ocsp=#true {
-        cipher "TLS_AES_256_GCM_SHA384"
-        cipher "TLS_CHACHA20_POLY1305_SHA256"
-    }
+    tls-options crypto-profile="cnsa" min-version="1.3" ocsp=#true
 }
 ```
 
-**See also:** [`min-version`](#min-version), [`cipher`](#cipher),
+**See also:** [`crypto-profile`](#crypto-profile),
+[`min-version`](#min-version), [`cipher`](#cipher),
 [`ocsp`](#ocsp), [`mtls`](#mtls).
+
+#### crypto-profile
+
+**Property** on [`tls-options`](#tls-options) and
+[`tls`](#tls-listener).  Optional.
+
+Which set of algorithms the listener offers: cipher suites, key
+exchange groups, signature algorithms, and the kinds of private key
+it will load.  One word picks the whole set.
+
+| Value | Offers |
+| --- | --- |
+| `"default"` | Post-quantum and CNSA algorithms first, then everything else a client may need.  Talks to every client. |
+| `"cnsa"` | CNSA 2.0, then CNSA 1.0 (RFC 9151).  Nothing else. |
+| `"cnsa2"` | CNSA 2.0 only (draft-becker-cnsa2-tls-profile). |
+
+```kdl
+server {
+    tls-options crypto-profile="cnsa2"
+}
+```
+
+**`"default"`** is post-quantum first and set for interoperability.
+The key exchange groups, most preferred first, are ML-KEM-1024,
+SECP384R1MLKEM1024, X25519MLKEM768, P-384, P-521, P-256 and X25519:
+every post-quantum group comes before every classical one.  The
+cipher suites start with AES-256-GCM, then AES-128-GCM and
+ChaCha20-Poly1305.  A client with none of the preferred algorithms
+still connects.
+
+**`"cnsa"`** and **`"cnsa2"`** follow NSA's Commercial National
+Security Algorithm Suite and refuse everything outside it:
+
+| | `"cnsa2"` | `"cnsa"` |
+| --- | --- | --- |
+| Protocol versions | TLS 1.3 | TLS 1.3, TLS 1.2 |
+| Cipher suites | AES-256-GCM-SHA384 | AES-256-GCM-SHA384 (TLS 1.3; ECDHE-ECDSA and ECDHE-RSA in TLS 1.2) |
+| Key exchange | ML-KEM-1024 | ML-KEM-1024, then P-384 |
+| Signatures and certificates | ML-DSA-87 | ML-DSA-87; ECDSA on P-384 with SHA-384; RSA with SHA-384 |
+| RSA keys | none | 3072 or 4096 bits |
+
+Under a CNSA profile:
+
+- A handshake with a client that lacks any part of the profile
+  fails.  That is what the profile is for; use `"default"` on
+  listeners that must serve the public.
+- The listener's certificate key must be of a kind the profile
+  allows, or the listener fails to start with an error naming the
+  key.  The whole chain should use the profile's algorithms.
+- [`tls "self-signed"`](#tls-self-signed) generates a matching key:
+  P-384 for `"cnsa"`, ML-DSA-87 for `"cnsa2"`.
+- [`tls "acme"`](#tls-acme) requests a P-384 certificate under
+  `"cnsa"`.  It is rejected with `"cnsa2"`: no ACME CA issues
+  ML-DSA-87 certificates, so use [`tls "files"`](#tls-files) with a
+  chain from a CA that does.
+- With [`mtls`](#mtls), client certificates are held to the same
+  algorithms.
+- `"cnsa"` picks CNSA 2.0 algorithms whenever the client offers
+  them, wherever they are in the client's list.
+
+A [`cipher`](#cipher) list narrows the profile and can never widen
+it: naming a suite outside the profile is a configuration error.
+A named [`certificate`](#certificate) is issued under the
+server-level profile, whichever listeners reference it.
+
+The profile is not yet supported on `udp://` (HTTP/3) listeners:
+naming any profile but `"default"` there, or inheriting one from
+the server block, is a configuration error.  Set
+`crypto-profile="default"` on that listener's `tls` node.
+
+**Default:** `"default"`.
+**See also:** [`cipher`](#cipher), [`min-version`](#min-version).
 
 #### min-version
 
@@ -290,11 +360,30 @@ tls-options min-version="1.3"
 **Repeated child** of [`tls-options`](#tls-options) and
 [`tls`](#tls-listener).  Optional.
 
-Cipher suite to enable, named with rustls's identifier string
-(e.g. `"TLS_AES_256_GCM_SHA384"`).  Each `cipher` child contributes
-one suite; the listed suites replace rustls's default cipher list
-in declaration order.  When no `cipher` child is present, rustls's
-defaults apply.
+Cipher suite to enable, by its IANA name (e.g.
+`"TLS_AES_256_GCM_SHA384"`).  Each `cipher` child contributes one
+suite; the listed suites replace the
+[`crypto-profile`](#crypto-profile)'s list, in declaration order.
+When no `cipher` child is present, the profile's own list applies.
+
+A suite must belong to the listener's profile.  Under `"default"`
+that is the nine suites below plus the AES-CCM suites
+(`TLS_AES_128_CCM_SHA256`, `TLS_ECDHE_ECDSA_WITH_AES_256_CCM`,
+`TLS_ECDHE_ECDSA_WITH_AES_128_CCM`), which are never offered unless
+named.  An unknown name, or one outside the profile, is reported by
+`--check-config`.
+
+| TLS 1.3 | TLS 1.2 |
+| --- | --- |
+| `TLS_AES_256_GCM_SHA384` | `TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384` |
+| `TLS_AES_128_GCM_SHA256` | `TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384` |
+| `TLS_CHACHA20_POLY1305_SHA256` | `TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256` |
+| | `TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256` |
+| | `TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256` |
+| | `TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256` |
+
+The TLS 1.3 suites are also accepted in the older `TLS13_...`
+spelling (`"TLS13_AES_256_GCM_SHA384"`).
 
 ```kdl
 tls-options {
@@ -303,8 +392,8 @@ tls-options {
 }
 ```
 
-**Default:** rustls defaults (currently the three TLS 1.3 AEAD
-suites plus a small TLS 1.2 set).
+**Default:** the [`crypto-profile`](#crypto-profile)'s suites.
+**See also:** [`crypto-profile`](#crypto-profile).
 
 #### ocsp
 
@@ -1851,7 +1940,8 @@ HTTPS; on a `udp://` listener the very same block serves HTTP/3
 `unix-dgram:` / `unix-seqpacket:` (QUIC is UDP-only).  The
 positional argument names the cert source kind; the rest of the
 surface depends on the kind.  All four kinds inherit
-[`tls-options`](#tls-options) settings (min-version, ciphers,
+[`tls-options`](#tls-options) settings (crypto-profile,
+min-version, ciphers,
 OCSP knobs, mTLS) from the server-level block and accept
 listener-level overrides.
 

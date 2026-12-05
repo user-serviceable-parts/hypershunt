@@ -65,7 +65,16 @@ hyper              = { version = "1",    features = ["http1", "http2", "server"]
 hyper-util         = { version = "0.1",  features = ["tokio", "server", "server-auto", "client", "client-legacy"] }
 http-body-util     = "0.1"
 bytes              = "1"
-rustls             = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std"] }
+# TLS runs on rustls 0.24 with the scytale provider.  Both are pinned
+# exactly: 0.24 is still a development release and each one may
+# change the provider traits, so the pair moves together.
+rustls             = { version = "=0.24.0-dev.3", default-features = false, features = ["std", "webpki"] }
+rustls-scytale     = "=0.11.0-dev.3.1"
+# rustls 0.23 stays in the tree for the crates that have no 0.24
+# release yet (quinn, hyper-rustls, instant-acme, ldap3).  Named
+# here so the paths not yet ported can build their configs and the
+# process default provider those crates expect can be installed.
+rustls023          = { package = "rustls", version = "0.23", default-features = false, features = ["aws-lc-rs", "std"] }
 # HTTP/3 stack -- unconditional so the packaged binary always serves
 # both TCP (h1/h2) and UDP (h3) listeners; an operator only needs to
 # declare a `udp:` listener in hypershunt.kdl to enable h3.

@@ -135,6 +135,47 @@ pub struct TlsOptions {
     pub min_version: Option<TlsVersion>,
     // Allowed cipher suites by name.  Empty means "provider defaults".
     pub ciphers: Vec<String>,
+    // Which algorithm set to offer; None means `CryptoProfile::Default`.
+    // Kept optional so a listener that says nothing inherits the
+    // server-wide choice, as `min_version` does.
+    pub crypto_profile: Option<CryptoProfile>,
+}
+
+/// The algorithm set a TLS endpoint offers (`crypto-profile=`).  Each
+/// is one rustls-scytale provider; see `cert::provider`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CryptoProfile {
+    /// Post-quantum and CNSA algorithms first, then everything else
+    /// a peer may need: prefers the strongest, talks to everyone.
+    #[default]
+    Default,
+    /// CNSA 2.0 only: TLS 1.3, AES-256-GCM, ML-KEM-1024, ML-DSA-87.
+    Cnsa2,
+    /// CNSA 2.0, then CNSA 1.0 (RFC 9151); nothing else.
+    Cnsa,
+}
+
+impl CryptoProfile {
+    /// The config spelling, for parsing and for error messages.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CryptoProfile::Default => "default",
+            CryptoProfile::Cnsa2 => "cnsa2",
+            CryptoProfile::Cnsa => "cnsa",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        [Self::Default, Self::Cnsa2, Self::Cnsa]
+            .into_iter()
+            .find(|p| p.as_str() == name)
+    }
+}
+
+impl std::fmt::Display for CryptoProfile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 impl TlsOptions {
@@ -147,6 +188,7 @@ impl TlsOptions {
             } else {
                 defaults.ciphers.clone()
             },
+            crypto_profile: self.crypto_profile.or(defaults.crypto_profile),
         }
     }
 }

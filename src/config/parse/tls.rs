@@ -5,7 +5,8 @@
 
 use super::super::kdl::*;
 use super::super::{
-    CertificateDef, TlsConfig, TlsListenerConfig, TlsOptions, TlsVersion,
+    CertificateDef, CryptoProfile, TlsConfig, TlsListenerConfig, TlsOptions,
+    TlsVersion,
 };
 use super::node_line;
 use ::kdl::KdlNode;
@@ -480,9 +481,20 @@ pub(crate) fn parse_tls_options(
                 .collect()
         })
         .unwrap_or_default();
+    let crypto_profile = prop_str(node, "crypto-profile")
+        .map(|s| {
+            CryptoProfile::from_name(&s).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "line {line}: {name}: unsupported crypto-profile \
+                     '{s}' (supported: \"default\", \"cnsa2\", \"cnsa\")"
+                )
+            })
+        })
+        .transpose()?;
     Ok(TlsOptions {
         min_version,
         ciphers,
+        crypto_profile,
     })
 }
 

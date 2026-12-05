@@ -1836,8 +1836,8 @@ index-file "index.html";
 
         // Build the h3 client side.  Self-signed cert => skip verify.
         // ALPN must advertise h3 or the server will reject the handshake.
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        let mut client_crypto = rustls::ClientConfig::builder()
+        crate::test::install_crypto_provider();
+        let mut client_crypto = rustls023::ClientConfig::builder()
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(
                 test_skip_verify::SkipServerVerification::new(),
@@ -2019,8 +2019,7 @@ index-file "index.html";
             .await;
         });
 
-        let _ = rustls::crypto::aws_lc_rs::default_provider()
-            .install_default();
+        crate::test::install_crypto_provider();
 
         // 2. Build an H3Client pointing at the upstream by literal IP
         // (no DNS lookup needed at request time).
@@ -2210,8 +2209,7 @@ index-file "index.html";
             )
             .await;
         });
-        let _ = rustls::crypto::aws_lc_rs::default_provider()
-            .install_default();
+        crate::test::install_crypto_provider();
 
         let upstream: hyper::Uri =
             format!("https://127.0.0.1:{}/", server_addr.port())
@@ -2367,8 +2365,7 @@ index-file "index.html";
             .await;
         });
 
-        let _ = rustls::crypto::aws_lc_rs::default_provider()
-            .install_default();
+        crate::test::install_crypto_provider();
 
         // Client sends `Content-Length: 4096` (4 x the cap) with an
         // empty body.  Per dispatch_request semantics, the listener
@@ -2507,8 +2504,7 @@ index-file "index.html";
             .await;
         });
 
-        let _ = rustls::crypto::aws_lc_rs::default_provider()
-            .install_default();
+        crate::test::install_crypto_provider();
 
         let upstream: hyper::Uri =
             format!("https://127.0.0.1:{}/", server_addr.port())
@@ -2604,8 +2600,7 @@ index-file "index.html";
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::time::Duration;
 
-        let _ = rustls::crypto::aws_lc_rs::default_provider()
-            .install_default();
+        crate::test::install_crypto_provider();
 
         let (_acc, pair) = crate::cert::tls::build_acceptor_with_pair_alpn(
             &crate::config::TlsListenerConfig {
@@ -2618,7 +2613,7 @@ index-file "index.html";
             None,
         )
         .unwrap();
-        let quic_cfg = crate::cert::tls::build_quic_server_config(
+        let quic_cfg = crate::cert::quic_legacy::build_quic_server_config(
             &CertPair {
                 chain: pair.chain,
                 key: crate::cert::tls::clone_key(&pair.key),
@@ -2765,8 +2760,7 @@ index-file "index.html";
         use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
         use std::time::Duration;
 
-        let _ = rustls::crypto::aws_lc_rs::default_provider()
-            .install_default();
+        crate::test::install_crypto_provider();
 
         // 1. Self-signed cert for the upstream.
         let (_acc, pair) = crate::cert::tls::build_acceptor_with_pair_alpn(
@@ -2780,7 +2774,7 @@ index-file "index.html";
             None,
         )
         .unwrap();
-        let quic_cfg = crate::cert::tls::build_quic_server_config(
+        let quic_cfg = crate::cert::quic_legacy::build_quic_server_config(
             &crate::cert::tls::CertPair {
                 chain: pair.chain,
                 key: crate::cert::tls::clone_key(&pair.key),
@@ -3027,6 +3021,7 @@ index-file "index.html";
     // used in the http3 round-trip test against our own self-signed
     // listener; never compiled into the binary.
     mod test_skip_verify {
+        use rustls023 as rustls;
         use rustls::client::danger::{
             HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
         };
@@ -3395,8 +3390,7 @@ index-file "index.html";
     async fn proxy_group_by_routes_by_variable() {
         // The proxy client is TLS-capable, so the process-level
         // rustls provider must be in place like other proxy tests.
-        let _ = rustls::crypto::aws_lc_rs::default_provider()
-            .install_default();
+        crate::test::install_crypto_provider();
         let main = TestBackend::start_responding(200, b"main").await;
         let beta = TestBackend::start_responding(200, b"beta").await;
         let template = format!(

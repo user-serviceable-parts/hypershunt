@@ -463,14 +463,27 @@ pub(crate) mod certs {
                 self.leaf_key_pem.as_bytes(),
             )
             .unwrap();
+            let identity =
+                rustls::crypto::Identity::from_cert_chain(certs).unwrap();
             Arc::new(
-                rustls::ServerConfig::builder()
-                    .with_no_client_auth()
-                    .with_single_cert(certs, key)
-                    .unwrap(),
+                rustls::ServerConfig::builder(Arc::new(
+                    rustls_scytale::DEFAULT_PROVIDER,
+                ))
+                .with_no_client_auth()
+                .with_single_cert(Arc::new(identity), key)
+                .unwrap(),
             )
         }
     }
+}
+
+/// Install the process-wide rustls 0.23 provider that the crates
+/// still on that version expect (see `main`).  Idempotent, so every
+/// test that touches TLS can call it.
+pub(crate) fn install_crypto_provider() {
+    // Err only means another test installed it first.
+    let _ = rustls023::crypto::aws_lc_rs::default_provider()
+        .install_default();
 }
 
 // -- TestTlsBackend ---------------------------------------------------
@@ -490,10 +503,8 @@ impl TestTlsBackend {
         use hyper::server::conn::http1;
         use hyper::service::service_fn;
         use hyper_util::rt::TokioIo;
-        use tokio_rustls::LazyConfigAcceptor;
 
-        let _ = rustls::crypto::aws_lc_rs::default_provider()
-            .install_default();
+        crate::test::install_crypto_provider();
         let listener = TokioTcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server_cfg = pki.server_config();
@@ -505,13 +516,15 @@ impl TestTlsBackend {
                 let cfg = server_cfg.clone();
                 let seen = seen.clone();
                 tokio::spawn(async move {
-                    let acceptor = LazyConfigAcceptor::new(
-                        rustls::server::Acceptor::default(),
-                        conn,
-                    );
-                    let Ok(start) = acceptor.await else { return };
+                    let Ok(start) = crate::tls_io::accept(conn).await
+                    else {
+                        return;
+                    };
                     seen.lock().unwrap().push(
-                        start.client_hello().server_name().map(String::from),
+                        start
+                            .client_hello()
+                            .server_name()
+                            .map(|n| n.as_ref().to_owned()),
                     );
                     let Ok(tls) = start.into_stream(cfg).await else {
                         return;

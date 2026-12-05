@@ -223,7 +223,6 @@ pub async fn run_tls(
     mut shutdown: watch::Receiver<bool>,
     mut stop_accept: watch::Receiver<bool>,
 ) -> Result<()> {
-    use tokio_rustls::LazyConfigAcceptor;
     let name = cfg.local_name();
     let local_addr = listener.tcp_local_addr();
     let local_unix: Option<std::path::PathBuf> =
@@ -283,15 +282,13 @@ pub async fn run_tls(
                             let tls_stream = match tokio::time::timeout(
                                 TLS_HANDSHAKE_TIMEOUT,
                                 async {
-                                    let start = LazyConfigAcceptor::new(
-                                        rustls::server::Acceptor::default(),
-                                        stream,
-                                    )
-                                    .await?;
+                                    let start =
+                                        crate::tls_io::accept(stream)
+                                            .await?;
                                     let sni = start
                                         .client_hello()
                                         .server_name()
-                                        .map(str::to_owned);
+                                        .map(|n| n.as_ref().to_owned());
                                     let cfg = map.pick(sni.as_deref());
                                     start.into_stream(cfg).await
                                 },
@@ -333,14 +330,13 @@ pub async fn run_tls(
                             };
                             debug!(%peer_addr, "TLS accepted");
                             // Extract a verified client-cert identity
-                            // (if any) before wrapping the stream:
-                            // rustls drops `peer_certificates` once the
-                            // application starts reading, so capture
-                            // here and stash on the per-connection svc.
-                            let client_cert = {
-                                let (_, conn) = tls_stream.get_ref();
-                                crate::cert::mtls::identity_from_connection(conn)
-                            };
+                            // (if any) before wrapping the stream, which
+                            // hands it to hyper: capture here and stash
+                            // on the per-connection svc.
+                            let client_cert =
+                                crate::cert::mtls::identity_from_connection(
+                                    tls_stream.connection(),
+                                );
                             let io = TokioIo::new(tls_stream);
                             let svc = HypershuntService {
                                 state,

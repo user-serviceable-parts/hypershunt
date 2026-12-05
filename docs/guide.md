@@ -639,6 +639,61 @@ listener "udp://[::]:443" { tls "ref" name="edge" }
 That second listener also turns on HTTP/3 — on a `udp://`
 listener a `tls` block selects HTTP/3 (see the next chapter).
 
+### Post-quantum and CNSA profiles
+
+Hypershunt is post-quantum first.  With no configuration, a TLS
+listener prefers ML-KEM-1024 key exchange, then the post-quantum
+hybrids (SECP384R1MLKEM1024, X25519MLKEM768), and only then a
+classical curve.  A client that supports any of them gets a
+connection that stays confidential even against a recording
+decrypted later by a quantum computer; a client that supports none
+still connects.  That default is chosen for interoperability.
+
+When a deployment has to follow NSA's Commercial National Security
+Algorithm Suite strictly, name a profile.  One property replaces
+the whole set of suites, groups and signature algorithms:
+
+```kdl
+server {
+    tls-options crypto-profile="cnsa2"   // or "cnsa"
+}
+```
+
+- `"cnsa2"` is CNSA 2.0 only: TLS 1.3, AES-256-GCM, ML-KEM-1024
+  and ML-DSA-87.  The listener needs an ML-DSA-87 certificate
+  chain, which today means a private CA and
+  [`tls "files"`](reference.md#tls-files).
+- `"cnsa"` is CNSA 2.0 with CNSA 1.0 behind it: it adds P-384,
+  ECDSA on P-384, RSA of 3072 or 4096 bits, and TLS 1.2 with
+  AES-256-GCM.  It works with ACME, which then requests a P-384
+  certificate.
+
+A strict profile refuses every client outside it, so a public
+site usually keeps the default and puts the strict profile on the
+listeners that need it:
+
+```kdl
+listener "tcp://[::]:443" {
+    tls "acme" email="you@example.com" {
+        domain "example.com"
+    }
+}
+listener "tcp://10.0.0.1:8443" {
+    tls "files" cert="/etc/pki/mldsa87-chain.pem" \
+        key="/etc/pki/mldsa87-key.pem" crypto-profile="cnsa2"
+}
+```
+
+Check what a listener negotiates with OpenSSL 3.5 or later:
+
+```sh
+openssl s_client -connect example.com:443 -groups MLKEM1024
+```
+
+The profile is not yet available on `udp://` (HTTP/3) listeners.
+The full tables are under
+[`crypto-profile`](reference.md#crypto-profile).
+
 ### OCSP stapling
 
 Hypershunt staples OCSP responses by default; no configuration
@@ -3085,6 +3140,9 @@ list:
       (not `"self-signed"`).
 - [ ] [`tls-options min-version="1.3"`](reference.md#min-version)
       unless legacy clients require 1.2.
+- [ ] Listeners held to CNSA name a
+      [`crypto-profile`](reference.md#crypto-profile); the rest keep
+      the post-quantum-first default.
 - [ ] [`ocsp`](reference.md#ocsp) is on (the default) so
       revocations propagate.
 - [ ] HTTP/3 is paired with HTTP/1.1+h2 on the same port — the

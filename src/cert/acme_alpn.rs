@@ -6,7 +6,7 @@
 //     critical extension with the SHA-256 of the ACME key
 //     authorization.  Used during validation only; thrown away
 //     afterwards.
-//   - `AlpnChallengeResolver`  is a rustls `ResolvesServerCert` that
+//   - `AlpnAwareResolver`  is a rustls `ServerCredentialResolver` that
 //     hands out the challenge cert whenever the ClientHello carries
 //     the `acme-tls/1` ALPN, and otherwise delegates to a "production"
 //     resolver/config the listener already had.
@@ -15,11 +15,12 @@
 // different domains don't clobber each other.
 
 use rcgen::string::Ia5String;
-use rcgen::{
-    CertificateParams, CustomExtension, DistinguishedName, KeyPair, SanType,
-};
+use crate::cert::provider::profile_provider;
+use crate::config::CryptoProfile;
+use rcgen::{CertificateParams, CustomExtension, DistinguishedName, SanType};
+use rustls::crypto::{Credentials, Identity, SelectedCredential};
+use rustls::error::PeerIncompatible;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-use rustls::sign::CertifiedKey;
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
@@ -29,7 +30,7 @@ use std::sync::{Arc, RwLock};
 /// list contains `acme-tls/1`.
 #[derive(Clone, Default)]
 pub struct AlpnChallengeStore {
-    inner: Arc<RwLock<HashMap<String, Arc<CertifiedKey>>>>,
+    inner: Arc<RwLock<HashMap<String, Arc<Credentials>>>>,
 }
 
 impl AlpnChallengeStore {
@@ -40,7 +41,7 @@ impl AlpnChallengeStore {
     /// Insert a challenge cert for `sni`.  Replaces any prior entry
     /// for the same name without warning -- the previous one was for
     /// a stale order.
-    pub fn put(&self, sni: String, ck: Arc<CertifiedKey>) {
+    pub fn put(&self, sni: String, ck: Arc<Credentials>) {
         self.inner
             .write()
             .unwrap_or_else(|p| p.into_inner())
@@ -57,7 +58,7 @@ impl AlpnChallengeStore {
 
     /// Look up the challenge cert for `sni`.  Returns `None` when no
     /// validation is in flight for that name.
-    pub fn get(&self, sni: &str) -> Option<Arc<CertifiedKey>> {
+    pub fn get(&self, sni: &str) -> Option<Arc<Credentials>> {
         self.inner
             .read()
             .unwrap_or_else(|p| p.into_inner())
@@ -81,12 +82,18 @@ impl AlpnChallengeStore {
 /// critical `id-pe-acmeIdentifier` extension carries the SHA-256
 /// digest of the key authorization, DER-encoded as an OCTET STRING.
 ///
-/// Returns a rustls `CertifiedKey` ready to be parked on the
+/// Returns rustls `Credentials` ready to be parked on the
 /// `AlpnChallengeStore`.
+///
+/// The key is of the kind `profile` signs with, and is loaded by that
+/// profile's provider: the challenge handshake runs on the listener's
+/// own `ServerConfig`, which under a CNSA profile signs with nothing
+/// else.
 pub fn build_challenge_cert(
     domain: &str,
     key_auth_digest: &[u8],
-) -> anyhow::Result<Arc<CertifiedKey>> {
+    profile: CryptoProfile,
+) -> anyhow::Result<Arc<Credentials>> {
     // id-pe-acmeIdentifier OID: 1.3.6.1.5.5.7.1.31 (RFC 8737 §3).
     const ACME_OID: &[u64] = &[1, 3, 6, 1, 5, 5, 7, 1, 31];
     // The extension value is a DER `OCTET STRING (SHA-256(keyAuth))`.
@@ -117,27 +124,37 @@ pub fn build_challenge_cert(
             .map_err(|e| anyhow::anyhow!("invalid SAN '{domain}': {e}"))?,
     )];
     params.custom_extensions.push(ext);
-    let kp = KeyPair::generate()?;
+    let kp = crate::cert::tls::generate_key_pair(profile)?;
     let cert = params.self_signed(&kp)?;
     let cert_der = CertificateDer::from(cert.der().to_vec());
     let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
         kp.serialize_der(),
     ));
-    let signing_key = rustls::crypto::aws_lc_rs::sign::any_supported_type(
-        &key_der,
-    )
-    .map_err(|e| anyhow::anyhow!("loading ACME challenge key: {e}"))?;
-    Ok(Arc::new(CertifiedKey::new(vec![cert_der], signing_key)))
+    let identity = Identity::from_cert_chain(vec![cert_der])
+        .map_err(|e| anyhow::anyhow!("ACME challenge certificate: {e}"))?;
+    let signing_key = profile_provider(profile)
+        .key_provider
+        .load_private_key(key_der)
+        .map_err(|e| anyhow::anyhow!("loading ACME challenge key: {e}"))?;
+    // Unchecked, because the check parses the certificate and rustls
+    // refuses one with a critical extension it does not know, which
+    // `id-pe-acmeIdentifier` is by design (RFC 8737 section 3).  The
+    // key and certificate were made together a few lines up, so
+    // there is no mismatch for the check to find.
+    Ok(Arc::new(Credentials::new_unchecked(
+        Arc::new(identity),
+        signing_key,
+    )))
 }
 
 /// rustls cert resolver that hands out a challenge cert when the
 /// ClientHello includes the `acme-tls/1` ALPN, and falls back to a
-/// pre-built production `CertifiedKey` otherwise.  Used inside the
+/// pre-built production credential otherwise.  Used inside the
 /// per-vhost `ServerConfig` so a TLS listener can serve real traffic
 /// and ACME validation traffic concurrently without a separate port.
 pub struct AlpnAwareResolver {
     pub store: AlpnChallengeStore,
-    pub production: Arc<CertifiedKey>,
+    pub production: Credentials,
 }
 
 impl std::fmt::Debug for AlpnAwareResolver {
@@ -148,11 +165,11 @@ impl std::fmt::Debug for AlpnAwareResolver {
     }
 }
 
-impl rustls::server::ResolvesServerCert for AlpnAwareResolver {
+impl rustls::server::ServerCredentialResolver for AlpnAwareResolver {
     fn resolve(
         &self,
-        client_hello: rustls::server::ClientHello<'_>,
-    ) -> Option<Arc<CertifiedKey>> {
+        client_hello: &rustls::server::ClientHello<'_>,
+    ) -> Result<SelectedCredential, rustls::Error> {
         // The challenge cert ONLY applies to handshakes that explicit
         // negotiate `acme-tls/1`; any other handshake gets the
         // production cert.  This prevents an in-progress order from
@@ -161,13 +178,16 @@ impl rustls::server::ResolvesServerCert for AlpnAwareResolver {
             .alpn()
             .map(|mut it| it.any(|p| p == b"acme-tls/1"))
             .unwrap_or(false);
-        if wants_challenge
-            && let Some(sni) = client_hello.server_name()
-            && let Some(ck) = self.store.get(sni)
-        {
-            return Some(ck);
-        }
-        Some(self.production.clone())
+        let challenge = match client_hello.server_name() {
+            Some(sni) if wants_challenge => self.store.get(sni.as_ref()),
+            _ => None,
+        };
+        let credentials = challenge.as_deref().unwrap_or(&self.production);
+        credentials
+            .signer(client_hello.signature_schemes())
+            .ok_or_else(|| {
+                PeerIncompatible::NoSignatureSchemesInCommon.into()
+            })
     }
 }
 
@@ -179,11 +199,16 @@ mod tests {
     fn store_round_trip() {
         let s = AlpnChallengeStore::new();
         assert!(s.is_empty());
-        let ck = build_challenge_cert("foo.example", &[0u8; 32]).unwrap();
+        let ck = build_challenge_cert(
+            "foo.example",
+            &[0u8; 32],
+            CryptoProfile::Default,
+        )
+        .unwrap();
         s.put("foo.example".into(), ck.clone());
         assert!(!s.is_empty());
         let got = s.get("foo.example").unwrap();
-        assert_eq!(got.cert.len(), 1);
+        assert!(matches!(&*got.identity, Identity::X509(_)));
         s.remove("foo.example");
         assert!(s.is_empty());
     }
@@ -194,9 +219,16 @@ mod tests {
         // id-pe-acmeIdentifier extension is present.  Use x509-parser
         // (already in the workspace) to walk the extensions.
         use x509_parser::prelude::FromDer;
-        let ck =
-            build_challenge_cert("foo.example", &[0x42u8; 32]).unwrap();
-        let der = ck.cert[0].as_ref();
+        let ck = build_challenge_cert(
+            "foo.example",
+            &[0x42u8; 32],
+            CryptoProfile::Default,
+        )
+        .unwrap();
+        let Identity::X509(id) = &*ck.identity else {
+            panic!("challenge identity is not a certificate");
+        };
+        let der = id.end_entity.as_ref();
         let (_, cert) =
             x509_parser::certificate::X509Certificate::from_der(der)
                 .expect("parse cert");

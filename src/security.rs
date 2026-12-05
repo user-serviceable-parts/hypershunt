@@ -124,10 +124,13 @@ pub fn bad_client_cert(peer: impl Display, reason: &'static str) {
 /// rejecting *our* cert via `AlertReceived`) return `None` and are never
 /// turned into a ban signal.
 pub fn client_cert_rejection(e: &std::io::Error) -> Option<&'static str> {
-    use rustls::{CertificateError, Error as TlsError};
+    use rustls::Error as TlsError;
+    use rustls::error::{CertificateError, PeerMisbehaved};
     let tls = e.get_ref()?.downcast_ref::<TlsError>()?;
     match tls {
-        TlsError::NoCertificatesPresented => Some("no-cert"),
+        TlsError::PeerMisbehaved(PeerMisbehaved::NoCertificatesPresented) => {
+            Some("no-cert")
+        }
         TlsError::InvalidCertificate(cert) => Some(match cert {
             CertificateError::Expired => "expired",
             CertificateError::Revoked => "revoked",
@@ -146,12 +149,15 @@ mod tests {
 
     #[test]
     fn classifies_client_cert_rejections() {
-        use rustls::{CertificateError, Error as TlsError};
+        use rustls::Error as TlsError;
+        use rustls::error::{CertificateError, PeerMisbehaved};
         let wrap = |e: TlsError| {
             std::io::Error::new(std::io::ErrorKind::InvalidData, e)
         };
         assert_eq!(
-            client_cert_rejection(&wrap(TlsError::NoCertificatesPresented)),
+            client_cert_rejection(&wrap(TlsError::PeerMisbehaved(
+                PeerMisbehaved::NoCertificatesPresented
+            ))),
             Some("no-cert")
         );
         assert_eq!(
@@ -243,7 +249,9 @@ mod tests {
         // client-cert rejection on our side.
         let alert = std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            TlsError::AlertReceived(rustls::AlertDescription::BadCertificate),
+            TlsError::AlertReceived(
+                rustls::error::AlertDescription::BadCertificate,
+            ),
         );
         assert_eq!(client_cert_rejection(&alert), None);
     }

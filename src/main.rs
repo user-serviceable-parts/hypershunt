@@ -39,6 +39,7 @@ mod reload;
 mod router;
 mod security;
 mod task;
+mod tls_io;
 mod upstream_tls;
 #[cfg(test)]
 mod test;
@@ -102,9 +103,12 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    // Must be installed before any TLS work, including rcgen's
-    // self-signed cert generation which also calls into rustls.
-    rustls::crypto::aws_lc_rs::default_provider()
+    // The crates still on rustls 0.23 (hyper-rustls, instant-acme,
+    // ldap3, quinn) take the process default provider, and with two
+    // 0.23 providers in the tree there is none unless one is
+    // installed.  hypershunt's own listeners do not use it: they are
+    // on rustls 0.24, with a provider named per listener.
+    rustls023::crypto::aws_lc_rs::default_provider()
         .install_default()
         .ok(); // Err just means it was already installed.
 

@@ -89,10 +89,10 @@ pub async fn build_tls_listener_future(
     let vhost_overrides = deps.vhost_alpn_overrides.load_full();
 
     let mtls_verifier: Option<
-        Arc<ArcSwap<Arc<dyn rustls::server::danger::ClientCertVerifier>>>,
+        Arc<ArcSwap<Arc<dyn rustls::server::danger::ClientVerifier>>>,
     > = match tls_cfg.mtls.as_ref() {
         Some(m) => Some(Arc::new(ArcSwap::new(Arc::new(
-            crate::cert::tls::build_client_verifier(m).with_context(|| {
+            crate::cert::tls::build_client_verifier(m, &opts).with_context(|| {
                 format!(
                     "building mTLS client verifier for listener '{}'",
                     cfg.bind
@@ -178,7 +178,7 @@ pub async fn build_tls_listener_future(
             tick.tick().await;
             loop {
                 tick.tick().await;
-                match crate::cert::tls::build_client_verifier(&mtls) {
+                match crate::cert::tls::build_client_verifier(&mtls, &opts) {
                     Ok(new_v) => {
                         verifier_swap.store(Arc::new(new_v));
                         let pair = cert_rx.borrow().clone();
@@ -283,16 +283,19 @@ pub async fn build_quic_listener_future(
     let opts = tls_cfg.options.resolve(&deps.tls_defaults);
     let alpn = cfg.alpn.clone();
     let quic_verifier: Option<
-        Arc<dyn rustls::server::danger::ClientCertVerifier>,
+        Arc<dyn rustls023::server::danger::ClientCertVerifier>,
     > = match tls_cfg.mtls.as_ref() {
-        Some(m) => Some(crate::cert::tls::build_client_verifier(m).with_context(
-            || {
-                format!(
-                    "building mTLS client verifier for QUIC listener '{}'",
-                    cfg.bind
-                )
-            },
-        )?),
+        Some(m) => Some(
+            crate::cert::quic_legacy::build_client_verifier(m).with_context(
+                || {
+                    format!(
+                        "building mTLS client verifier for QUIC listener \
+                         '{}'",
+                        cfg.bind
+                    )
+                },
+            )?,
+        ),
         None => None,
     };
 

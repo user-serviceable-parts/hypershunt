@@ -15,5 +15,7 @@ pub mod acme_account;
 pub mod acme_alpn;
 pub mod mtls;
 pub mod ocsp;
+pub mod provider;
+pub mod quic_legacy;
 pub mod state;
 pub mod tls;

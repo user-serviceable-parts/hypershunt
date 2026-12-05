@@ -9,7 +9,7 @@ use crate::test::{TestServer, TestTlsBackend};
 use std::sync::Arc;
 
 fn install_provider() {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    crate::test::install_crypto_provider();
 }
 
 async fn get(srv: &TestServer, path: &str) -> u16 {

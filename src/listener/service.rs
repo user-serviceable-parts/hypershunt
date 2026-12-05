@@ -2612,8 +2612,7 @@ mod tests {
         // code after that point runs.
         // The proxy handler builds a TLS-capable client even for a
         // plain-HTTP upstream, which needs a process-wide provider.
-        let _ = rustls::crypto::aws_lc_rs::default_provider()
-            .install_default();
+        crate::test::install_crypto_provider();
         let backend = TestBackend::start_hanging().await;
         let template = format!(
             r#"
@@ -2825,8 +2824,7 @@ mod tests {
         // rewrite edits the response rather than rebuilding it -- a
         // gRPC-Web caller in a browser cannot read the status it is
         // sent unless the configured CORS header survives.
-        let _ = rustls::crypto::aws_lc_rs::default_provider()
-            .install_default();
+        crate::test::install_crypto_provider();
         let srv = TestServer::start(
             r#"
             listener "tcp://{addr}"

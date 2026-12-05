@@ -7,7 +7,6 @@
 // extensions (and the auth Principal).
 
 use anyhow::Context;
-use rustls::pki_types::CertificateDer;
 use std::sync::Arc;
 use x509_parser::extensions::{GeneralName, ParsedExtension};
 use x509_parser::prelude::FromDer;
@@ -29,22 +28,10 @@ pub struct ClientCertIdentity {
 }
 
 impl ClientCertIdentity {
-    /// Parse the first cert in a peer-cert chain.  The chain is
-    /// expected to be the value returned by
-    /// `rustls::ServerConnection::peer_certificates`, so we only
-    /// look at the leaf -- the verifier has already chained it to
-    /// a configured trust anchor.
-    pub fn from_chain(
-        chain: &[CertificateDer<'_>],
-    ) -> anyhow::Result<Self> {
-        let leaf = chain
-            .first()
-            .ok_or_else(|| anyhow::anyhow!("empty peer cert chain"))?;
-        Self::from_der(leaf.as_ref())
-    }
-
-    /// Parse a single DER-encoded X.509 cert.  Public so unit tests
-    /// can drive it without a full rustls stack.
+    /// Parse a single DER-encoded X.509 cert: the leaf the peer
+    /// presented.  Only the leaf is looked at -- the verifier has
+    /// already chained it to a configured trust anchor.  Public so
+    /// unit tests can drive it without a full rustls stack.
     pub fn from_der(der: &[u8]) -> anyhow::Result<Self> {
         let (_, cert) = x509_parser::certificate::X509Certificate::from_der(
             der,
@@ -86,14 +73,20 @@ impl ClientCertIdentity {
     }
 }
 
-/// Convenience: extract and parse the leaf cert from a rustls
-/// `ServerConnection` reference.  Returns `None` when the peer sent
-/// no certificate (only possible in `mode "optional"` deployments).
+/// Convenience: extract and parse the leaf cert from a rustls server
+/// connection.  Returns `None` when the peer sent no certificate
+/// (only possible in `mode "optional"` deployments).
 pub fn identity_from_connection(
-    conn: &rustls::ServerConnection,
+    conn: &rustls::CommonState,
 ) -> Option<Arc<ClientCertIdentity>> {
-    let chain = conn.peer_certificates()?;
-    match ClientCertIdentity::from_chain(chain).context(
+    // Raw public keys are never negotiated (the verifier accepts
+    // X.509 only), so an identity that is not a certificate carries
+    // nothing to parse.
+    let rustls::crypto::Identity::X509(id) = conn.peer_identity()?.identity()
+    else {
+        return None;
+    };
+    match ClientCertIdentity::from_der(id.end_entity.as_ref()).context(
         "parsing verified client certificate",
     ) {
         Ok(id) => Some(Arc::new(id)),
@@ -146,14 +139,5 @@ mod tests {
         let der = build_cert("alice", &[]);
         let id = ClientCertIdentity::from_der(&der).unwrap();
         assert!(id.sans.is_empty());
-    }
-
-    #[test]
-    fn empty_chain_is_error() {
-        let err = ClientCertIdentity::from_chain(&[]).unwrap_err();
-        assert!(
-            err.to_string().contains("empty peer cert chain"),
-            "got: {err}"
-        );
     }
 }
