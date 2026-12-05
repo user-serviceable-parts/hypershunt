@@ -29,7 +29,6 @@ use anyhow::{Context, Result, anyhow};
 use arc_swap::ArcSwap;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
-use hyper_rustls::HttpsConnectorBuilder;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
 use rasn::types::{Integer, OctetString};
@@ -217,11 +216,7 @@ pub async fn fetch_staple(
     // the codebase.  Responders typically live on plain HTTP but some
     // CAs (notably Let's Encrypt's "OCSP responder") front them with
     // HTTPS, so the connector advertises both.
-    let connector = HttpsConnectorBuilder::new()
-        .with_webpki_roots()
-        .https_or_http()
-        .enable_http1()
-        .build();
+    let connector = crate::https::HttpsConnector::with_webpki_roots()?;
     let client: Client<_, Full<Bytes>> =
         Client::builder(TokioExecutor::new()).build(connector);
 

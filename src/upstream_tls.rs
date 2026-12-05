@@ -7,11 +7,6 @@
 
 use crate::config::UpstreamTlsConfig;
 use anyhow::Context;
-// Upstream TLS over TCP still runs on rustls 0.23: its consumers
-// (hyper-rustls, tokio-rustls connectors) have no rustls 0.24
-// release.  HTTP/3 upstreams are on 0.24 (`::rustls`) already, so
-// the same settings are built twice until TCP follows.
-use rustls023 as rustls;
 use rustls::pki_types::ServerName;
 use std::sync::Arc;
 
@@ -22,8 +17,6 @@ use std::sync::Arc;
 #[derive(Clone, Debug)]
 pub struct UpstreamTls {
     pub config: Arc<rustls::ClientConfig>,
-    /// The same trust settings for an HTTP/3 upstream.
-    pub quic_config: Arc<::rustls::ClientConfig>,
     pub server_name: Option<ServerName<'static>>,
 }
 
@@ -39,19 +32,27 @@ impl UpstreamTls {
     }
 }
 
-/// Build the upstream TLS client for `cfg`.  ALPN is deliberately
-/// left unset: hyper-rustls fills it in from `enable_http1()` /
-/// `enable_http2()` and panics on a pre-populated list, and the h3
-/// client sets `h3` itself.
+/// Build the upstream TLS client for `cfg`.
+///
+/// It runs on the default provider whatever profile the listeners
+/// use: post-quantum key exchange first, and everything else an
+/// upstream may need after it.  What a backend supports is not ours
+/// to restrict, and a strict profile here would turn a listener
+/// setting into an outage behind it.
+///
+/// ALPN is deliberately left unset: each transport sets its own
+/// (`https::HttpsConnector` for h1/h2, the h3 client `h3`), and the
+/// stream proxy offers none.
 pub fn build_upstream_tls(
     cfg: &UpstreamTlsConfig,
 ) -> anyhow::Result<UpstreamTls> {
+    let builder = rustls::ClientConfig::builder(Arc::new(
+        rustls_scytale::DEFAULT_PROVIDER,
+    ));
     let config = if cfg.skip_verify {
-        rustls::ClientConfig::builder()
+        builder
             .dangerous()
-            .with_custom_certificate_verifier(Arc::new(
-                SkipServerVerification,
-            ))
+            .with_custom_certificate_verifier(Arc::new(SkipVerification))
             .with_no_client_auth()
     } else {
         let roots = match &cfg.ca_file {
@@ -62,10 +63,9 @@ pub fn build_upstream_tls(
                 roots
             }
         };
-        rustls::ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth()
-    };
+        builder.with_root_certificates(roots).with_no_client_auth()
+    }
+    .context("building upstream TLS client configuration")?;
     let server_name = cfg
         .server_name
         .as_deref()
@@ -77,38 +77,8 @@ pub fn build_upstream_tls(
         .transpose()?;
     Ok(UpstreamTls {
         config: Arc::new(config),
-        quic_config: Arc::new(build_quic_config(cfg)?),
         server_name,
     })
-}
-
-/// `cfg` as a rustls 0.24 client configuration, on the default
-/// (interoperable, post-quantum first) provider: what an upstream
-/// supports is not ours to restrict.
-fn build_quic_config(
-    cfg: &UpstreamTlsConfig,
-) -> anyhow::Result<::rustls::ClientConfig> {
-    let builder = ::rustls::ClientConfig::builder(Arc::new(
-        rustls_scytale::DEFAULT_PROVIDER,
-    ));
-    let config = if cfg.skip_verify {
-        builder
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(SkipVerification))
-            .with_no_client_auth()
-    } else {
-        let mut roots = ::rustls::RootCertStore::empty();
-        match &cfg.ca_file {
-            // Both rustls versions share one `pki_types`, so the
-            // anchors parsed for 0.23 are the anchors here.
-            Some(path) => roots.roots = load_ca_bundle(path)?.roots,
-            None => {
-                roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned())
-            }
-        }
-        builder.with_root_certificates(roots).with_no_client_auth()
-    };
-    config.context("building upstream TLS client configuration")
 }
 
 /// Read a PEM bundle into a root store.  A bundle that yields no
@@ -135,83 +105,34 @@ fn load_ca_bundle(path: &str) -> anyhow::Result<rustls::RootCertStore> {
 /// against in-process listeners.  Operators explicitly opt in via
 /// config; this MUST NOT become the default.
 #[derive(Debug)]
-pub(crate) struct SkipServerVerification;
-
-mod skip_verify_impl {
-    use super::SkipServerVerification;
-    use rustls023 as rustls;
-    use rustls::client::danger::{
-        HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
-    };
-    use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-    use rustls::{DigitallySignedStruct, SignatureScheme};
-
-    impl ServerCertVerifier for SkipServerVerification {
-        fn verify_server_cert(
-            &self,
-            _: &CertificateDer<'_>,
-            _: &[CertificateDer<'_>],
-            _: &ServerName<'_>,
-            _: &[u8],
-            _: UnixTime,
-        ) -> Result<ServerCertVerified, rustls::Error> {
-            Ok(ServerCertVerified::assertion())
-        }
-        fn verify_tls12_signature(
-            &self,
-            _: &[u8],
-            _: &CertificateDer<'_>,
-            _: &DigitallySignedStruct,
-        ) -> Result<HandshakeSignatureValid, rustls::Error> {
-            Ok(HandshakeSignatureValid::assertion())
-        }
-        fn verify_tls13_signature(
-            &self,
-            _: &[u8],
-            _: &CertificateDer<'_>,
-            _: &DigitallySignedStruct,
-        ) -> Result<HandshakeSignatureValid, rustls::Error> {
-            Ok(HandshakeSignatureValid::assertion())
-        }
-        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-            rustls::crypto::aws_lc_rs::default_provider()
-                .signature_verification_algorithms
-                .supported_schemes()
-        }
-    }
-}
-
-/// `SkipServerVerification` for rustls 0.24: accepts any server
-/// certificate.  Reached only through `tls skip-verify=#true`.
-#[derive(Debug)]
 pub(crate) struct SkipVerification;
 
 mod skip_verification_impl {
     use super::SkipVerification;
-    use ::rustls::client::danger::{
+    use rustls::client::danger::{
         HandshakeSignatureValid, ServerIdentity, ServerVerifier,
         SignatureVerificationInput,
     };
-    use ::rustls::crypto::{SignatureScheme, VerifiedIdentity};
+    use rustls::crypto::{SignatureScheme, VerifiedIdentity};
     use std::hash::Hasher;
 
     impl ServerVerifier for SkipVerification {
         fn verify_identity<'a>(
             &self,
             identity: &ServerIdentity<'a, '_>,
-        ) -> Result<VerifiedIdentity<'a>, ::rustls::Error> {
+        ) -> Result<VerifiedIdentity<'a>, rustls::Error> {
             Ok(VerifiedIdentity::assertion(identity.identity.clone()))
         }
         fn verify_tls12_signature(
             &self,
             _: &SignatureVerificationInput<'_>,
-        ) -> Result<HandshakeSignatureValid, ::rustls::Error> {
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
             Ok(HandshakeSignatureValid::assertion())
         }
         fn verify_tls13_signature(
             &self,
             _: &SignatureVerificationInput<'_>,
-        ) -> Result<HandshakeSignatureValid, ::rustls::Error> {
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
             Ok(HandshakeSignatureValid::assertion())
         }
         fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
@@ -234,10 +155,6 @@ mod skip_verification_impl {
 mod tests {
     use super::*;
 
-    fn install_provider() {
-        crate::test::install_crypto_provider();
-    }
-
     fn tmp_file(name: &str, body: &str) -> std::path::PathBuf {
         let p = std::env::temp_dir()
             .join(format!("hypershunt-utls-{}-{name}", std::process::id()));
@@ -247,14 +164,12 @@ mod tests {
 
     #[test]
     fn public_roots_by_default() {
-        install_provider();
         let t = build_upstream_tls(&UpstreamTlsConfig::default()).unwrap();
         assert!(t.server_name.is_none());
     }
 
     #[test]
     fn skip_verify_builds() {
-        install_provider();
         let t = build_upstream_tls(&UpstreamTlsConfig {
             skip_verify: true,
             ..Default::default()
@@ -265,7 +180,6 @@ mod tests {
 
     #[test]
     fn server_name_is_parsed_and_preferred() {
-        install_provider();
         let t = build_upstream_tls(&UpstreamTlsConfig {
             server_name: Some("api.internal".into()),
             ..Default::default()
@@ -280,7 +194,6 @@ mod tests {
 
     #[test]
     fn missing_ca_file_is_an_error() {
-        install_provider();
         let err = build_upstream_tls(&UpstreamTlsConfig {
             ca_file: Some("/nonexistent/ca.pem".into()),
             ..Default::default()
@@ -292,7 +205,6 @@ mod tests {
 
     #[test]
     fn ca_file_without_certificates_is_an_error() {
-        install_provider();
         let p = tmp_file("empty.pem", "not a certificate\n");
         let err = build_upstream_tls(&UpstreamTlsConfig {
             ca_file: Some(p.to_string_lossy().into_owned()),
@@ -306,7 +218,6 @@ mod tests {
 
     #[test]
     fn ca_file_with_a_ca_loads() {
-        install_provider();
         let p = tmp_file("ca.pem", &crate::test::certs::ca_pem_only());
         let t = build_upstream_tls(&UpstreamTlsConfig {
             ca_file: Some(p.to_string_lossy().into_owned()),

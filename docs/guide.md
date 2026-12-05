@@ -846,6 +846,12 @@ block fixes both halves without turning verification off:
 an address that is not in it.  Put the block on `proxy` as the
 pool default, or on one `upstream` to override it there.
 
+Connections to upstreams are post-quantum first as well, and always
+use the interoperable default: a listener's
+[`crypto-profile`](reference.md#crypto-profile) does not narrow what
+hypershunt offers a backend, so a strict listener cannot break the
+hop behind it.
+
 ```kdl
 proxy {
     tls { ca-file "pki/internal-ca.pem" }          // pool default
@@ -3050,8 +3056,9 @@ sockets into a container.
 ### What survives
 
 Across both reload and upgrade:
-- Established TCP connections.
-- TLS sessions (rustls tickets survive process replacement).
+- Established TCP connections, and the TLS sessions on them.
+  Resumption state is not carried over: a client that reconnects
+  afterwards does a full handshake.
 - ACME-issued certificates (persisted under
   [`state-dir`](reference.md#state-dir)).
 - The JWT signing key.

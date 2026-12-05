@@ -20,8 +20,7 @@ use opentelemetry::global;
 use opentelemetry::propagation::TextMapPropagator;
 use opentelemetry::trace::TracerProvider as _;
 use hyper::header::HeaderMap;
-use hyper_rustls::HttpsConnector;
-use hyper_util::client::legacy::connect::HttpConnector;
+use crate::https::HttpsConnector;
 use opentelemetry_http::HttpClient;
 use opentelemetry_http::hyper::HyperClient;
 use opentelemetry_http::{HeaderExtractor, HeaderInjector};
@@ -98,7 +97,7 @@ impl Drop for OtelGuard {
 /// server's runtime and waits for the result.
 #[derive(Debug)]
 struct RuntimeClient {
-    inner: HyperClient<HttpsConnector<HttpConnector>>,
+    inner: HyperClient<HttpsConnector>,
     handle: tokio::runtime::Handle,
 }
 
@@ -130,11 +129,7 @@ pub fn init(cfg: &TracingConfig) -> anyhow::Result<(OtelGuard, Tracer)> {
     // webpki roots: the collector is usually a local plaintext hop, but
     // a SaaS endpoint needs a trust anchor and we don't want to depend
     // on the host store being populated in a container.
-    let https = hyper_rustls::HttpsConnectorBuilder::new()
-        .with_webpki_roots()
-        .https_or_http()
-        .enable_http1()
-        .build();
+    let https = HttpsConnector::with_webpki_roots()?;
     let client = RuntimeClient {
         inner: HyperClient::new(
             https,
