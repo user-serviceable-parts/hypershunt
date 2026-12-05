@@ -11,7 +11,7 @@
   </p>
 </div>
 
-> **Status:** stable — 1.5.0.  The configuration format is stable and
+> **Status:** stable — 1.6.0.  The configuration format is stable and
 > the project follows semantic versioning.
 
 hypershunt puts the whole serving stack in one coherent place: a
