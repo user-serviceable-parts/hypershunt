@@ -24,10 +24,11 @@ COPY Cargo.toml ./
 RUN mkdir src \
     && echo 'fn main() {}' > src/main.rs \
     && cargo build --release \
-    # Remove stub output so cargo recompiles main.rs from the real source.
-    # The dep object files in deps/ are preserved — no need to rebuild them.
-    && rm -f target/release/hypershunt target/release/hypershunt.d \
-             target/release/deps/hypershunt-* \
+    # Drop the stub's own artifacts and fingerprint so cargo recompiles
+    # main.rs from the real source.  Asking cargo to do it, instead of
+    # removing files by path, keeps this right when cargo moves where
+    # it puts them.  The compiled dependencies are kept.
+    && cargo clean --release -p hypershunt \
     && rm -rf src
 
 # ── Real build ────────────────────────────────────────────────────────────────
@@ -37,7 +38,13 @@ COPY src ./src
 # docs edits don't bust the build cache.
 COPY docs/hs-icon.svg ./docs/hs-icon.svg
 COPY docs/hs-favicon.svg ./docs/hs-favicon.svg
-RUN cargo build --release
+# COPY keeps the sources' own timestamps, which are older than the stub
+# build above; cargo compares timestamps, so make the entry point newer.
+# Then prove the result is the real program: a stub that slipped
+# through builds, packages and ships without a single error otherwise.
+RUN touch src/main.rs \
+    && cargo build --release \
+    && target/release/hypershunt --version | grep -q '^hypershunt '
 
 # ── Runtime stage ─────────────────────────────────────────────────────────────
 FROM debian:trixie-slim
