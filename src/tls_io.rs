@@ -50,9 +50,6 @@ const INPUT_LIMIT: usize = 0xffff + READ_SIZE;
 pub type ServerStream<IO> = TlsStream<IO, ServerSide>;
 
 /// A client-side stream, as `connect` returns.
-// Outbound connections are still made by tokio-rustls on rustls
-// 0.23; until they move here, only the tests are clients.
-#[cfg_attr(not(test), allow(dead_code))]
 pub type ClientStream<IO> = TlsStream<IO, ClientSide>;
 
 /// Ciphertext read from the transport and not yet consumed by rustls.
@@ -354,7 +351,6 @@ where
 }
 
 /// Run a whole client handshake on `io`, to the server `name`.
-#[cfg_attr(not(test), allow(dead_code))]
 pub async fn connect<IO>(
     config: &Arc<ClientConfig>,
     name: ServerName<'static>,
@@ -436,6 +432,11 @@ where
             peer_closed: false,
             close_sent: false,
         }
+    }
+
+    /// The transport underneath, for what only it knows (addresses).
+    pub fn io(&self) -> &IO {
+        &self.wire.io
     }
 
     /// The connection's state: negotiated protocol, peer identity,

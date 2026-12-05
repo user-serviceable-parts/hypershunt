@@ -39,6 +39,7 @@ mod reload;
 mod router;
 mod security;
 mod task;
+mod https;
 mod quic_tls;
 mod tls_io;
 mod upstream_tls;
@@ -104,11 +105,12 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    // The crates still on rustls 0.23 (hyper-rustls, instant-acme,
-    // ldap3) take the process default provider, and with two
-    // 0.23 providers in the tree there is none unless one is
-    // installed.  hypershunt's own listeners do not use it: they are
-    // on rustls 0.24, with a provider named per listener.
+    // The third-party clients still on rustls 0.23 (instant-acme,
+    // ldap3, reqwest) take the process default provider, and with
+    // two 0.23 providers in the tree there is none unless one is
+    // installed.  hypershunt's own TLS does not use it: listeners
+    // and upstream connections are on rustls 0.24, with a provider
+    // named per configuration.
     rustls023::crypto::aws_lc_rs::default_provider()
         .install_default()
         .ok(); // Err just means it was already installed.

@@ -1448,8 +1448,8 @@ impl HypershuntService {
             max_body_bytes,
             auto_alt_svc,
             // mTLS identity propagation on the HTTP/3 / QUIC path is not
-            // wired yet: quinn doesn't expose `peer_certificates()` at the
-            // same point as tokio_rustls, so the verifier still enforces
+            // wired yet: quinn doesn't expose the peer's identity at the
+            // same point as the TCP path, so the verifier still enforces
             // trust + revocation at handshake, but the per-request Principal
             // stays Anonymous on this transport for v1.
             client_cert: None,

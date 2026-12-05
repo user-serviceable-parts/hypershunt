@@ -20,7 +20,7 @@ use http_body_util::{BodyExt, combinators::UnsyncBoxBody};
 use hyper::body::Incoming;
 use hyper::header::{HeaderMap, HeaderName, HeaderValue};
 use hyper::{Request, Response, Uri};
-use hyper_rustls::HttpsConnector;
+use crate::https::{Alpn, HttpsConnector};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
@@ -83,7 +83,7 @@ impl tower_service::Service<Uri> for UnixConnector {
 // QUIC (HTTP/3).
 #[allow(clippy::large_enum_variant)]
 pub(super) enum ProxyClient {
-    Http(Client<HttpsConnector<HttpConnector>, UpstreamBody>),
+    Http(Client<HttpsConnector, UpstreamBody>),
     #[cfg(unix)]
     Unix(Client<UnixConnector, UpstreamBody>),
     /// HTTP/3 over QUIC.  Holds a long-lived `quinn::Endpoint` shared
@@ -533,7 +533,7 @@ pub(crate) struct HttpHealthProber {
     /// per-upstream since `upstream { tls { ... } }`.
     clients: std::collections::HashMap<
         String,
-        Client<HttpsConnector<HttpConnector>, UpstreamBody>,
+        Client<HttpsConnector, UpstreamBody>,
     >,
 }
 
@@ -548,21 +548,12 @@ impl HttpHealthProber {
         for u in upstreams {
             let tls = build_upstream_tls(&u.effective_tls(pool_tls))
                 .with_context(|| format!("health probe for {:?}", u.url))?;
-            let mut http_conn = HttpConnector::new();
-            http_conn.enforce_http(false);
-            let builder = hyper_rustls::HttpsConnectorBuilder::new()
-                .with_tls_config((*tls.config).clone())
-                .https_or_http();
-            let builder = match &tls.server_name {
-                Some(name) => builder.with_server_name_resolver(
-                    hyper_rustls::FixedServerNameResolver::new(name.clone()),
-                ),
-                None => builder,
-            };
-            let connector = builder
-                .enable_http1()
-                .enable_http2()
-                .wrap_connector(http_conn);
+            let connector = HttpsConnector::new(
+                HttpConnector::new(),
+                &tls.config,
+                tls.server_name.clone(),
+                Alpn::Http2AndHttp1,
+            );
             let client =
                 Client::builder(TokioExecutor::new()).build(connector);
             clients.insert(u.url.clone(), client);
@@ -1372,10 +1363,6 @@ mod tests {
         use hyper::Request;
         use hyper_util::rt::{TokioExecutor, TokioIo};
         use std::sync::Mutex;
-
-        // The proxy's HttpsConnector builds a rustls ClientConfig even
-        // for plaintext upstreams, which needs a process-wide provider.
-        crate::test::install_crypto_provider();
 
         // What the backend saw, for the assertions below.
         let seen: SeenRequest = Arc::new(Mutex::new(None));

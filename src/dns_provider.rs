@@ -14,7 +14,6 @@ use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
-use hyper_rustls::HttpsConnectorBuilder;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
 use std::sync::Arc;
@@ -71,16 +70,10 @@ pub fn build(cfg: &DnsProviderConfig) -> Result<Arc<dyn DnsProvider>> {
 /// rustls + webpki roots so we trust the same CAs as the rest of
 /// the binary.  Tokio executor and HTTP/1.1 are enough for these
 /// short request/response pairs.
-fn https_client() -> Client<
-    hyper_rustls::HttpsConnector<hyper_util::client::legacy::connect::HttpConnector>,
-    Full<Bytes>,
-> {
-    let connector = HttpsConnectorBuilder::new()
-        .with_webpki_roots()
-        .https_or_http()
-        .enable_http1()
-        .build();
-    Client::builder(TokioExecutor::new()).build(connector)
+fn https_client()
+-> anyhow::Result<Client<crate::https::HttpsConnector, Full<Bytes>>> {
+    let connector = crate::https::HttpsConnector::with_webpki_roots()?;
+    Ok(Client::builder(TokioExecutor::new()).build(connector))
 }
 
 // ---------------------------------------------------------------
@@ -114,7 +107,7 @@ impl DnsProvider for AcmeDnsProvider {
             .header("Content-Type", "application/json")
             .body(Full::new(Bytes::from(body)))
             .context("building acme-dns update request")?;
-        let resp = https_client()
+        let resp = https_client()?
             .request(req)
             .await
             .context("acme-dns /update")?;
@@ -172,7 +165,7 @@ impl DnsProvider for CloudflareProvider {
             .header("Content-Type", "application/json")
             .body(Full::new(Bytes::from(body)))
             .context("building Cloudflare create-record request")?;
-        let resp = https_client()
+        let resp = https_client()?
             .request(req)
             .await
             .context("Cloudflare POST dns_records")?;
@@ -207,7 +200,7 @@ impl DnsProvider for CloudflareProvider {
             .header("Authorization", self.auth_header())
             .body(Full::new(Bytes::new()))
             .context("building Cloudflare list-records request")?;
-        let resp = https_client()
+        let resp = https_client()?
             .request(req)
             .await
             .context("Cloudflare GET dns_records")?;
@@ -243,7 +236,7 @@ impl DnsProvider for CloudflareProvider {
             .header("Authorization", self.auth_header())
             .body(Full::new(Bytes::new()))
             .context("building Cloudflare delete-record request")?;
-        let resp = https_client()
+        let resp = https_client()?
             .request(req)
             .await
             .context("Cloudflare DELETE dns_records")?;

@@ -84,7 +84,7 @@ impl H3Client {
         // quinn wants to own its ClientConfig, and it sets the `h3`
         // ALPN below, so the shared config is cloned rather than
         // mutated under everyone else.
-        let crypto = (*tls.quic_config).clone();
+        let crypto = (*tls.config).clone();
         let sni = tls.server_name.as_ref().map(server_name_to_string);
         Self::new_with_crypto(upstream, crypto, sni, pool_idle)
     }

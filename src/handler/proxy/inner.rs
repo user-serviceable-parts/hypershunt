@@ -299,30 +299,18 @@ impl InnerProxyClient {
         // advertise h2 get HTTP/2 (with multiplexing + header
         // compression), and h1-only backends fall back transparently.
         let mut http_conn = HttpConnector::new();
-        http_conn.enforce_http(false); // allow https URIs
         if let Some(d) = connect_timeout {
             http_conn.set_connect_timeout(Some(d));
         }
-        // Don't set alpn_protocols on the config: hyper-rustls 0.27's
-        // `with_tls_config` panics if ALPN is pre-populated.  The
-        // builder injects the right ALPN list based on the
-        // subsequent `enable_http1()` / `enable_http2()` calls.
-        let https_builder = hyper_rustls::HttpsConnectorBuilder::new()
-            .with_tls_config((*tls.config).clone())
-            .https_or_http();
-        // A `server-name` override replaces the name hyper-rustls
+        // A `server-name` override replaces the name the connector
         // would otherwise take from the request URI, for both SNI and
         // certificate verification.  DNS still resolves the URI host.
-        let https_builder = match &tls.server_name {
-            Some(name) => https_builder.with_server_name_resolver(
-                hyper_rustls::FixedServerNameResolver::new(name.clone()),
-            ),
-            None => https_builder,
-        };
-        let connector = https_builder
-            .enable_http1()
-            .enable_http2()
-            .wrap_connector(http_conn);
+        let connector = crate::https::HttpsConnector::new(
+            http_conn,
+            &tls.config,
+            tls.server_name.clone(),
+            crate::https::Alpn::Http2AndHttp1,
+        );
         let client = http_builder.build(connector);
         // Auto-discovery only makes sense for https upstreams that
         // could plausibly advertise h3 over QUIC.  Plaintext http://
@@ -967,10 +955,12 @@ impl InnerProxyClient {
             // `proxy-protocol=`.
             let tls = &self.h3_params.tls;
             let server_name = tls.server_name_or(from_url);
-            let tls_stream =
-                match tokio_rustls::TlsConnector::from(tls.config.clone())
-                    .connect(server_name, stream)
-                    .await
+            let tls_stream = match crate::tls_io::connect(
+                &tls.config,
+                server_name,
+                stream,
+            )
+            .await
             {
                 Ok(s) => s,
                 Err(e) => {

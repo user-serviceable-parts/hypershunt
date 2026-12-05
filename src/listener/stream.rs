@@ -29,7 +29,7 @@ use tracing::debug;
 #[cfg(unix)]
 pub(super) enum BackendStream {
     Tcp(tokio::net::TcpStream),
-    TlsTcp(Box<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>),
+    TlsTcp(Box<crate::tls_io::ClientStream<tokio::net::TcpStream>>),
     Unix(tokio::net::UnixStream),
     /// TLS-over-unix-stream upstream: the same `rustls::ClientConfig`
     /// path as `TlsTcp` but wrapping a Unix domain socket.  The
@@ -37,13 +37,13 @@ pub(super) enum BackendStream {
     /// upstream has no host:port identity of its own; operators
     /// rarely run TLS over UDS, but the symmetry is cheap to provide
     /// and keeps the validation matrix free of an asymmetric case.
-    TlsUnix(Box<tokio_rustls::client::TlsStream<tokio::net::UnixStream>>),
+    TlsUnix(Box<crate::tls_io::ClientStream<tokio::net::UnixStream>>),
 }
 
 #[cfg(not(unix))]
 pub(super) enum BackendStream {
     Tcp(tokio::net::TcpStream),
-    TlsTcp(Box<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>),
+    TlsTcp(Box<crate::tls_io::ClientStream<tokio::net::TcpStream>>),
 }
 
 impl tokio::io::AsyncRead for BackendStream {
@@ -390,10 +390,13 @@ where
                         )
                         .expect("static name is valid"),
                     );
-                    let connector = tokio_rustls::TlsConnector::from(
-                        tls.config.clone(),
-                    );
-                    match connector.connect(server_name, raw).await {
+                    match crate::tls_io::connect(
+                        &tls.config,
+                        server_name,
+                        raw,
+                    )
+                    .await
+                    {
                         Ok(s) => BackendStream::TlsUnix(Box::new(s)),
                         Err(e) => {
                             tracing::warn!(
@@ -508,8 +511,7 @@ async fn connect_tcp_upstream(
         let server_name = tls.server_name_or(
             rustls::pki_types::ServerName::IpAddress(upstream.ip().into()),
         );
-        let connector = tokio_rustls::TlsConnector::from(tls.config.clone());
-        match connector.connect(server_name, tcp).await {
+        match crate::tls_io::connect(&tls.config, server_name, tcp).await {
             Ok(s) => Ok(Some(BackendStream::TlsTcp(Box::new(s)))),
             Err(e) => {
                 tracing::warn!(

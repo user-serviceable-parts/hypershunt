@@ -93,10 +93,13 @@ profile. `"cnsa2"` needs an ML-DSA-87 certificate chain, which public
 CAs do not issue yet. See
 [`crypto-profile`](docs/reference.md#crypto-profile) for the details.
 
-TLS and QUIC on these listeners, and on connections to HTTP/3
+TLS and QUIC on these listeners, and on hypershunt's connections to
 upstreams, run on
 [scytale](https://github.com/user-serviceable-parts/scytale), a
-pure-Rust cryptography library. It is not FIPS validated.
+pure-Rust cryptography library. It is not FIPS validated. Connections
+to upstreams always use the interoperable default, whatever profile
+the listeners use. The ACME, LDAP and OIDC clients are still on the
+previous TLS stack and do not yet offer post-quantum key exchange.
 
 ## Features
 
