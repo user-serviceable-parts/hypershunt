@@ -108,7 +108,7 @@ impl H3Client {
 
     fn new_with_crypto(
         upstream: &Uri,
-        mut crypto: rustls::ClientConfig,
+        mut crypto: rustls023::ClientConfig,
         sni: Option<String>,
         pool_idle: Option<std::time::Duration>,
     ) -> anyhow::Result<Self> {

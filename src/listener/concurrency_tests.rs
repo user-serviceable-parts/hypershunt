@@ -25,8 +25,7 @@ impl GatedBackend {
     async fn start() -> Self {
         // The proxy handler builds a TLS-capable client even for a
         // plain-HTTP upstream, which needs a process-wide provider.
-        let _ = rustls::crypto::aws_lc_rs::default_provider()
-            .install_default();
+        crate::test::install_crypto_provider();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (gate, open) = watch::channel(false);
@@ -329,7 +328,7 @@ async fn open_websocket_tunnel_holds_its_slot_until_closed() {
         accept_async, connect_async, tungstenite::protocol::Message,
     };
 
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    crate::test::install_crypto_provider();
     let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let echo_addr = echo.local_addr().unwrap();
     tokio::spawn(async move {

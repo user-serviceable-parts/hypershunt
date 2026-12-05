@@ -7,6 +7,9 @@
 
 use crate::config::UpstreamTlsConfig;
 use anyhow::Context;
+// Upstream TLS still runs on rustls 0.23: its consumers (hyper-rustls,
+// tokio-rustls connectors, quinn) have no rustls 0.24 release.
+use rustls023 as rustls;
 use rustls::pki_types::ServerName;
 use std::sync::Arc;
 
@@ -102,6 +105,7 @@ pub(crate) struct SkipServerVerification;
 
 mod skip_verify_impl {
     use super::SkipServerVerification;
+    use rustls023 as rustls;
     use rustls::client::danger::{
         HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
     };
@@ -148,8 +152,7 @@ mod tests {
     use super::*;
 
     fn install_provider() {
-        let _ = rustls::crypto::aws_lc_rs::default_provider()
-            .install_default();
+        crate::test::install_crypto_provider();
     }
 
     fn tmp_file(name: &str, body: &str) -> std::path::PathBuf {

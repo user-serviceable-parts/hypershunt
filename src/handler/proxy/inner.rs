@@ -1028,8 +1028,7 @@ mod tests {
     fn test_client() -> InnerProxyClient {
         // The connector builds a rustls ClientConfig even for a
         // plaintext upstream, which needs a process-wide provider.
-        let _ = rustls::crypto::aws_lc_rs::default_provider()
-            .install_default();
+        crate::test::install_crypto_provider();
         InnerProxyClient::new(
             "http://127.0.0.1:9999",
             false,

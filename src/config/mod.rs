@@ -1542,6 +1542,62 @@ impl Config {
                 );
             }
         }
+        // TLS options must name a provider that can be built: known
+        // cipher names, inside the chosen crypto-profile, with a
+        // suite left for some protocol version.  Checked here so that
+        // `--check-config` reports it, not the first listener start.
+        crate::cert::provider::build_provider(&self.server.tls_defaults)
+            .context("server tls-options")?;
+        let is_acme = |cert: &TlsConfig| match cert {
+            TlsConfig::Acme { .. } => true,
+            TlsConfig::Ref(r) => self.certificates.iter().any(|c| {
+                &c.name == r && matches!(c.source, TlsConfig::Acme { .. })
+            }),
+            _ => false,
+        };
+        // No public CA issues ML-DSA-87 certificates, and CNSA 2.0
+        // allows no other: an ACME order could only produce a
+        // certificate the listener then refuses to load.
+        const ACME_CNSA2: &str = "crypto-profile \"cnsa2\" cannot be used \
+             with an ACME certificate: CNSA 2.0 requires an ML-DSA-87 \
+             certificate chain, which ACME CAs do not issue; use \
+             `tls \"files\"` with such a chain, or crypto-profile \"cnsa\"";
+        for l in self.listeners.iter() {
+            let Some(t) = &l.tls else { continue };
+            let at = loc(name, l.line);
+            let opts = t.options.resolve(&self.server.tls_defaults);
+            crate::cert::provider::build_provider(&opts)
+                .with_context(|| format!("{at}listener tls options"))?;
+            if opts.crypto_profile == Some(CryptoProfile::Cnsa2)
+                && is_acme(&t.cert)
+            {
+                bail!("{at}{ACME_CNSA2}");
+            }
+            // HTTP/3 still runs on the previous TLS stack, which
+            // knows none of the CNSA providers.  Refusing is better
+            // than a listener that looks restricted and is not.
+            if l.bind.kind == SocketKind::UdpDgram
+                && opts.crypto_profile.unwrap_or_default()
+                    != CryptoProfile::Default
+            {
+                bail!(
+                    "{at}crypto-profile is not yet supported on udp:// \
+                     (HTTP/3) listeners; set crypto-profile=\"default\" \
+                     on this listener's tls node"
+                );
+            }
+        }
+        // A named certificate is issued under the server-wide options,
+        // whichever listeners use it.
+        if self.server.tls_defaults.crypto_profile
+            == Some(CryptoProfile::Cnsa2)
+        {
+            for c in &self.certificates {
+                if matches!(c.source, TlsConfig::Acme { .. }) {
+                    bail!("{}{ACME_CNSA2}", loc(name, c.line));
+                }
+            }
+        }
         // ACME mode requires a state_dir for cert/account storage.
         // Detect ACME via direct usage *or* a Ref that resolves to ACME.
         let uses_acme = self

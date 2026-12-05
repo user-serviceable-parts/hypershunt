@@ -20,6 +20,8 @@
 // existing shell assertion helpers can wrap it the same way.
 
 use bytes::Buf;
+// quinn's TLS binding is on rustls 0.23; see `rustls023` in Cargo.toml.
+use rustls023 as rustls;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -246,6 +248,7 @@ struct SkipVerify;
 
 mod skip_verify_impl {
     use super::SkipVerify;
+    use rustls023 as rustls;
     use rustls::client::danger::{
         HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
     };

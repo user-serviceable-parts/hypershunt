@@ -192,6 +192,7 @@ listener-level [`<tls-node>`](#tls-node).
 
 ### `tls-option-prop`
 
+- `crypto-profile=`( `"default"` | `"cnsa2"` | `"cnsa"` )
 - `min-version=`( `"1.2"` | `"1.3"` )
 - `ocsp=`[`<boolean>`](#boolean)
 - `ocsp-timeout=`[`<integer>`](#integer)
@@ -202,8 +203,6 @@ listener-level [`<tls-node>`](#tls-node).
 
 - `"cipher"` [`<string>`](#string)
 - [`<mtls-block>`](#mtls-block)
-
-`cipher` is a repeating single-argument child (rule 4).
 
 `cipher` is a repeating single-argument child (rule 4).
 

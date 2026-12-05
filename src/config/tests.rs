@@ -1562,16 +1562,238 @@ fn tls_options_resolve_inheritance() {
     let global = TlsOptions {
         min_version: Some(TlsVersion::Tls12),
         ciphers: vec!["TLS13_AES_256_GCM_SHA384".into()],
+        crypto_profile: Some(CryptoProfile::Cnsa),
     };
-    // Listener overrides min_version but not ciphers.
+    // Listener overrides min_version but not ciphers or the profile.
     let per_listener = TlsOptions {
         min_version: Some(TlsVersion::Tls13),
         ciphers: vec![],
+        crypto_profile: None,
     };
     let resolved = per_listener.resolve(&global);
     assert!(matches!(resolved.min_version, Some(TlsVersion::Tls13)));
     // Falls back to global ciphers since listener has none.
     assert_eq!(resolved.ciphers, ["TLS13_AES_256_GCM_SHA384"]);
+    assert_eq!(resolved.crypto_profile, Some(CryptoProfile::Cnsa));
+
+    // A listener that names a profile keeps its own.
+    let own = TlsOptions {
+        crypto_profile: Some(CryptoProfile::Cnsa2),
+        ..Default::default()
+    };
+    assert_eq!(
+        own.resolve(&global).crypto_profile,
+        Some(CryptoProfile::Cnsa2)
+    );
+}
+
+/// Parse a config with one TLS listener: `server_opts` goes on a
+/// server-wide `tls-options` node, `tls` is the listener's own node.
+fn parse_tls(server_opts: &str, tls: &str) -> anyhow::Result<Config> {
+    Config::parse(&format!(
+        r#"
+        server state-dir="/tmp" {{
+            tls-options {server_opts}
+        }}
+        listener "tcp://[::]:443" {{
+            {tls}
+        }}
+        vhost "h" {{
+            location "/" {{
+                static root="."
+            }}
+        }}
+        "#
+    ))
+}
+
+fn listener_tls_options(cfg: &Config) -> TlsOptions {
+    cfg.listeners[0]
+        .tls
+        .as_ref()
+        .unwrap()
+        .options
+        .resolve(&cfg.server.tls_defaults)
+}
+
+#[test]
+fn crypto_profile_defaults_to_unset() {
+    let cfg = parse_tls("", r#"tls "self-signed""#).unwrap();
+    assert_eq!(cfg.server.tls_defaults.crypto_profile, None);
+    assert_eq!(listener_tls_options(&cfg).crypto_profile, None);
+}
+
+#[test]
+fn crypto_profile_parses_each_value() {
+    for (name, profile) in [
+        ("default", CryptoProfile::Default),
+        ("cnsa2", CryptoProfile::Cnsa2),
+        ("cnsa", CryptoProfile::Cnsa),
+    ] {
+        let cfg = parse_tls(
+            "",
+            &format!(r#"tls "self-signed" crypto-profile="{name}""#),
+        )
+        .unwrap();
+        assert_eq!(
+            listener_tls_options(&cfg).crypto_profile,
+            Some(profile),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn crypto_profile_is_inherited_and_overridden() {
+    let cfg =
+        parse_tls(r#"crypto-profile="cnsa2""#, r#"tls "self-signed""#)
+            .unwrap();
+    assert_eq!(
+        listener_tls_options(&cfg).crypto_profile,
+        Some(CryptoProfile::Cnsa2)
+    );
+    let cfg = parse_tls(
+        r#"crypto-profile="cnsa2""#,
+        r#"tls "self-signed" crypto-profile="default""#,
+    )
+    .unwrap();
+    assert_eq!(
+        listener_tls_options(&cfg).crypto_profile,
+        Some(CryptoProfile::Default)
+    );
+}
+
+#[test]
+fn crypto_profile_unknown_is_error() {
+    let err = parse_tls("", r#"tls "self-signed" crypto-profile="cnsa1""#)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("unsupported crypto-profile 'cnsa1'"), "{err}");
+    let err = parse_tls(r#"crypto-profile="fips""#, r#"tls "self-signed""#)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("unsupported crypto-profile 'fips'"), "{err}");
+}
+
+#[test]
+fn cipher_names_are_checked_at_validation() {
+    let err = format!(
+        "{:#}",
+        parse_tls(
+            "",
+            r#"tls "self-signed" {
+                cipher "TLS_RSA_WITH_RC4_128_MD5"
+            }"#,
+        )
+        .unwrap_err()
+    );
+    assert!(err.contains("unknown cipher suite"), "{err}");
+    // The server-wide block is checked even when no listener uses it.
+    let err = format!(
+        "{:#}",
+        Config::parse(
+            r#"
+            server {
+                tls-options {
+                    cipher "nonsense"
+                }
+            }
+            listener "tcp://[::]:80"
+            vhost "h" {
+                location "/" {
+                    static root="."
+                }
+            }
+            "#,
+        )
+        .unwrap_err()
+    );
+    assert!(err.contains("server tls-options"), "{err}");
+}
+
+#[test]
+fn iana_cipher_names_are_accepted() {
+    parse_tls(
+        "",
+        r#"tls "self-signed" {
+            cipher "TLS_AES_256_GCM_SHA384"
+            cipher "TLS_CHACHA20_POLY1305_SHA256"
+        }"#,
+    )
+    .unwrap();
+}
+
+#[test]
+fn cipher_outside_inherited_profile_is_error() {
+    // The profile comes from the server block and the cipher from
+    // the listener: the check is on the resolved pair.
+    let err = format!(
+        "{:#}",
+        parse_tls(
+            r#"crypto-profile="cnsa""#,
+            r#"tls "self-signed" {
+                cipher "TLS13_CHACHA20_POLY1305_SHA256"
+            }"#,
+        )
+        .unwrap_err()
+    );
+    assert!(err.contains("is not part of crypto-profile \"cnsa\""), "{err}");
+}
+
+#[test]
+fn acme_with_cnsa2_is_error() {
+    let acme = |props: &str| {
+        format!(
+            r#"tls "acme" email="a@example.com" {props} {{
+                domain "example.com"
+            }}"#
+        )
+    };
+    let err = parse_tls("", &acme(r#"crypto-profile="cnsa2""#))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("cannot be used with an ACME certificate"), "{err}");
+    // Inherited from the server block, the same.
+    let err = parse_tls(r#"crypto-profile="cnsa2""#, &acme(""))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("cannot be used with an ACME certificate"), "{err}");
+    // CNSA 1.0 allows P-384 certificates, which ACME CAs do issue.
+    parse_tls("", &acme(r#"crypto-profile="cnsa""#)).unwrap();
+}
+
+#[test]
+fn crypto_profile_on_http3_listener_is_error_for_now() {
+    let parse = |server: &str, tls: &str| {
+        Config::parse(&format!(
+            r#"
+            server {{
+                tls-options {server}
+            }}
+            listener "udp://[::]:443" {{
+                tls "self-signed" {tls}
+            }}
+            vhost "h" {{
+                location "/" {{
+                    static root="."
+                }}
+            }}
+            "#
+        ))
+    };
+    for (server, tls) in [
+        ("", r#"crypto-profile="cnsa""#),
+        (r#"crypto-profile="cnsa""#, ""),
+    ] {
+        let err = parse(server, tls).unwrap_err().to_string();
+        assert!(err.contains("not yet supported on udp://"), "{err}");
+    }
+    // The default profile, named or not, and a listener that opts
+    // back out of a server-wide CNSA profile, are fine.
+    parse("", "").unwrap();
+    parse("", r#"crypto-profile="default""#).unwrap();
+    parse(r#"crypto-profile="cnsa""#, r#"crypto-profile="default""#)
+        .unwrap();
 }
 
 #[test]

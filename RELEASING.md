@@ -109,8 +109,9 @@ container images.
   turns `-` into `~`, RPM turns `-` into `_`.
 - **Checksums:** writes `SHA256SUMS` over the `.deb` / `.rpm` artifacts.
 - **Release notes:** runs `scripts/release-notes.sh "$VERSION"`, which
+  opens with the "Post-quantum TLS" section lifted from `README.md`,
   builds a Conventional-Commits changelog since the previous `v*` tag and
-  appends the Features/Standards sections lifted from `README.md`.
+  appends the Features/Standards sections, also from `README.md`.
 - **GitHub Release:** creates a **draft** release titled
   `hypershunt vX.Y.Z` with the `.deb`, `.rpm`, and `SHA256SUMS` attached.
 
@@ -119,6 +120,13 @@ container images.
 Once the workflow finishes, the container images are already live on
 `ghcr.io`.  Open the **draft** GitHub Release, review the generated notes
 and attached assets, and publish it to finalize.
+
+The notes must open with the post-quantum block; check it is there and
+still true of the build (which listeners it covers, the group order).
+For the release that moves TLS to rustls 0.24 and scytale, add an
+"Upgrade notes" section by hand under "What's new": the provider
+change, the new default suite and group order, and which connections
+are still on the previous stack.
 
 Then publish the crate to crates.io (one-time `cargo login` with an API
 token from <https://crates.io/me> first):

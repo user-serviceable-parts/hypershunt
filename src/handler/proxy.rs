@@ -1375,8 +1375,7 @@ mod tests {
 
         // The proxy's HttpsConnector builds a rustls ClientConfig even
         // for plaintext upstreams, which needs a process-wide provider.
-        let _ = rustls::crypto::aws_lc_rs::default_provider()
-            .install_default();
+        crate::test::install_crypto_provider();
 
         // What the backend saw, for the assertions below.
         let seen: SeenRequest = Arc::new(Mutex::new(None));
@@ -1450,8 +1449,7 @@ mod tests {
     async fn plaintext_upstream_without_grpc_stays_http1() {
         use std::sync::Mutex;
 
-        let _ = rustls::crypto::aws_lc_rs::default_provider()
-            .install_default();
+        crate::test::install_crypto_provider();
         let seen: SeenRequest = Arc::new(Mutex::new(None));
         let backend_addr = spawn_recording_backend(seen.clone()).await;
 
@@ -1487,8 +1485,7 @@ mod tests {
     async fn scheme_h2c_applies_to_ordinary_requests() {
         use std::sync::Mutex;
 
-        let _ = rustls::crypto::aws_lc_rs::default_provider()
-            .install_default();
+        crate::test::install_crypto_provider();
         let seen: SeenRequest = Arc::new(Mutex::new(None));
         let backend_addr = spawn_recording_backend(seen.clone()).await;
 

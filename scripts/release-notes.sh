@@ -2,7 +2,9 @@
 #
 # Generate GitHub Release notes for hypershunt.
 #
-# The notes have two parts:
+# The notes have three parts:
+#   0. The README's "Post-quantum TLS" section, first, because it is the
+#      thing a reader deciding whether to upgrade most needs to see.
 #   1. "What's new in <version>" — derived from the Conventional Commit
 #      subjects between the previous release tag and this one, so the delta
 #      is authored by the commit log rather than by hand.
@@ -113,12 +115,19 @@ render() {
 
 # emit_readme_section <heading>  — reproduce a "## heading" section verbatim,
 # from its heading line through the line before the next "## " (or EOF).
+# Links into docs/ are relative in the README, which resolves on the
+# repository page but not on a release page, so they are made absolute
+# when the repository is known.
 emit_readme_section() {
     awk -v h="## $1" '
         $0 == h        { grab = 1; print; next }
         grab && /^## / { exit }
         grab           { print }
-    ' "$readme"
+    ' "$readme" | if [[ -n "$repo" ]]; then
+        sed "s#](docs/#](https://github.com/$repo/blob/$ref/docs/#g"
+    else
+        cat
+    fi
 }
 
 # Owner/name for doc links: CI provides it; locally derive from the remote.
@@ -130,6 +139,10 @@ fi
 ref="${GITHUB_REF_NAME:-$current_tag}"
 
 {
+    # Opens the notes: nothing above it, so it is what the release page
+    # and the feed excerpt show.
+    emit_readme_section "Post-quantum TLS"
+
     printf "## What's new in %s\n\n" "$version"
     [[ -z "$prev_tag" ]] && printf 'Initial release.\n\n'
 

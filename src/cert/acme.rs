@@ -19,12 +19,12 @@ use instant_acme::{
     AuthorizationStatus, ChallengeType, Identifier, LetsEncrypt, NewOrder,
     OrderStatus, RetryPolicy,
 };
-use rcgen::{CertificateParams, DistinguishedName, KeyPair};
+use rcgen::{CertificateParams, DistinguishedName};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio_rustls::TlsAcceptor;
+use crate::tls_io::TlsAcceptor;
 
 // Shared challenge token storage.
 // Key = token, value = key_authorization.  Populated during HTTP-01
@@ -155,6 +155,7 @@ impl AcmeManager {
             dns_provider,
             alpn_store: None,
             profile: config.profile.clone(),
+            crypto_profile: tls_opts.crypto_profile.unwrap_or_default(),
         });
         Self::with_provisioner(config, challenges, tls_opts, provisioner)
     }
@@ -186,6 +187,7 @@ impl AcmeManager {
             dns_provider,
             alpn_store: Some(alpn_store.clone()),
             profile: config.profile.clone(),
+            crypto_profile: tls_opts.crypto_profile.unwrap_or_default(),
         });
         let mut mgr = Self::with_provisioner(
             config, challenges, tls_opts, provisioner,
@@ -711,6 +713,10 @@ struct RealProvisioner {
     // advertised list before ordering so a typo fails with the real
     // choices rather than an opaque CA error.
     profile: Option<String>,
+    // The listener's `crypto-profile`: decides the kind of key made
+    // for the certificate and for a TLS-ALPN-01 challenge, since a
+    // CNSA listener loads no key outside its profile.
+    crypto_profile: crate::config::CryptoProfile,
 }
 
 #[async_trait]
@@ -821,6 +827,7 @@ impl Provisioner for RealProvisioner {
                     let ck = crate::cert::acme_alpn::build_challenge_cert(
                         &domain,
                         digest.as_ref(),
+                        self.crypto_profile,
                     )
                     .context("building TLS-ALPN-01 challenge cert")?;
                     store.put(domain.clone(), ck);
@@ -868,9 +875,11 @@ impl Provisioner for RealProvisioner {
         // Tear down challenge state now validation has succeeded.
         cleanup.run(challenges).await;
 
-        // Generate P-256 key pair, submit CSR, and retrieve cert.
+        // Generate a key pair of the profile's kind, submit the CSR,
+        // and retrieve the cert.
         let (cert_chain_pem, key_pem) =
-            finalize_order(&mut order, domains).await?;
+            finalize_order(&mut order, domains, self.crypto_profile)
+                .await?;
 
         Ok((cert_chain_pem, key_pem))
     }
@@ -882,11 +891,13 @@ impl Provisioner for RealProvisioner {
 async fn finalize_order(
     order: &mut instant_acme::Order,
     domains: &[String],
+    crypto_profile: crate::config::CryptoProfile,
 ) -> anyhow::Result<(String, String)> {
     let mut params = CertificateParams::new(domains.to_vec())
         .context("building CSR params")?;
     params.distinguished_name = DistinguishedName::new();
-    let key_pair = KeyPair::generate().context("generating key pair")?;
+    let key_pair = tls::generate_key_pair(crypto_profile)
+        .context("generating key pair")?;
     let csr = params
         .serialize_request(&key_pair)
         .context("serializing CSR")?;
@@ -1045,15 +1056,13 @@ mod tests {
             .min(now - Duration::minutes(1));
         params.not_after = now + Duration::days(remaining_days);
         params.distinguished_name = DistinguishedName::new();
-        let key = KeyPair::generate().unwrap();
+        let key = rcgen::KeyPair::generate().unwrap();
         let cert = params.self_signed(&key).unwrap();
         (cert.pem(), key.serialize_pem())
     }
 
     fn install_provider() {
-        rustls::crypto::aws_lc_rs::default_provider()
-            .install_default()
-            .ok();
+        crate::test::install_crypto_provider();
     }
 
     fn test_manager(
@@ -1765,7 +1774,9 @@ mod tests {
             dns.clone();
         let alpn_store = crate::cert::acme_alpn::AlpnChallengeStore::new();
         let dummy_ck = crate::cert::acme_alpn::build_challenge_cert(
-            "foo.example", &[0u8; 32],
+            "foo.example",
+            &[0u8; 32],
+            crate::config::CryptoProfile::Default,
         )
         .unwrap();
         alpn_store.put("foo.example".into(), dummy_ck);
