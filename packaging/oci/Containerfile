@@ -20,10 +20,13 @@ WORKDIR /build
 # Build a stub binary from the manifests alone so that Docker/podman can cache
 # the compiled dependency graph.  Re-used on subsequent builds when only src/
 # changes.
-COPY Cargo.toml ./
+# Cargo.lock comes along and both builds pass --locked, so the image is
+# built from the dependency versions that were tested and audited, not
+# from whatever resolves on the day.
+COPY Cargo.toml Cargo.lock ./
 RUN mkdir src \
     && echo 'fn main() {}' > src/main.rs \
-    && cargo build --release \
+    && cargo build --release --locked \
     # Drop the stub's own artifacts and fingerprint so cargo recompiles
     # main.rs from the real source.  Asking cargo to do it, instead of
     # removing files by path, keeps this right when cargo moves where
@@ -43,7 +46,7 @@ COPY docs/hs-favicon.svg ./docs/hs-favicon.svg
 # Then prove the result is the real program: a stub that slipped
 # through builds, packages and ships without a single error otherwise.
 RUN touch src/main.rs \
-    && cargo build --release \
+    && cargo build --release --locked \
     && target/release/hypershunt --version | grep -q '^hypershunt '
 
 # ── Runtime stage ─────────────────────────────────────────────────────────────
