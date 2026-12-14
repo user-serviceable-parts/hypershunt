@@ -8,25 +8,25 @@
 // step-ca, ...), and the operator may point a certificate at a
 // different directory at any time without the account changing.
 //
-// So the only state persisted here is the key itself, at
-// `{state_dir}/acme/account-key.pem`.  Registrations are rediscovered
-// from the key on first use after startup (`create_from_key` finds
-// the existing account or creates one) and cached in memory per
-// directory URL for the life of the process.  Nothing on disk binds
-// the key to a URL, so a config change can never leave a stale
+// So the only state persisted here is the key itself, a P-384 key at
+// `{state_dir}/acme/account-p384.pem`.  Registrations are
+// rediscovered from the key on first use after startup (the CA
+// returns the existing account or creates one) and cached in memory
+// per directory URL for the life of the process.  Nothing on disk
+// binds the key to a URL, so a config change can never leave a stale
 // binding behind.
 //
-// Earlier releases stored `{state_dir}/acme_account.json`, an
-// instant-acme `AccountCredentials` blob that embedded the directory
-// URL and was consulted *instead of* the configured `server=`.  On
-// first start the key is lifted out of that file; the file itself is
-// left in place so a downgrade keeps working.
+// Earlier releases kept a P-256 key, at `acme/account-key.pem` or
+// inside `acme_account.json`.  P-256 is under the floor for keys
+// hypershunt holds, so neither is read: the first certificate after
+// an upgrade generates the P-384 key, which is a new account, and
+// registers it.  Nothing is carried over because nothing needs to
+// be -- the certificates on disk stay valid and the next order
+// authorizes its names afresh.  The old files are left in place so
+// a downgrade keeps working.
 
-use anyhow::{Context, bail};
-use base64::Engine as _;
-use base64::prelude::BASE64_STANDARD;
-use instant_acme::{Account, AccountCredentials, Key};
-use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+use crate::cert::acme_client::{Account, AccountKey, HttpsTransport, Transport};
+use anyhow::Context;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -46,11 +46,13 @@ struct Registration {
 /// registrations.  Shared by every `AcmeManager`; one per `state-dir`.
 pub struct AccountStore {
     key_path: PathBuf,
-    legacy_path: PathBuf,
-    /// PKCS#8 DER of the account key, loaded or generated on first
-    /// use so a config that never issues a certificate never touches
-    /// the state directory.
-    key: OnceCell<Vec<u8>>,
+    /// The account key, loaded or generated on first use so a config
+    /// that never issues a certificate never touches the state
+    /// directory.
+    key: OnceCell<Arc<AccountKey>>,
+    /// The connection to CAs, built on first use for the same
+    /// reason; tests supply their own.
+    transport: OnceCell<Arc<dyn Transport>>,
     /// Directory URL -> registration.  One cell per directory: two
     /// blocks starting together against the same CA register the
     /// key once rather than racing, while a slow CA holds up only
@@ -62,11 +64,23 @@ pub struct AccountStore {
 impl AccountStore {
     pub fn new(state_dir: &Path) -> Self {
         Self {
-            key_path: state_dir.join("acme").join("account-key.pem"),
-            legacy_path: state_dir.join("acme_account.json"),
+            key_path: state_dir.join("acme").join("account-p384.pem"),
             key: OnceCell::new(),
+            transport: OnceCell::new(),
             registrations: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// A store that talks to `transport` instead of the network.
+    #[cfg(test)]
+    pub(crate) fn with_transport(
+        state_dir: &Path,
+        transport: Arc<dyn Transport>,
+    ) -> Self {
+        let store = Self::new(state_dir);
+        // A fresh cell: cannot already be set.
+        let _ = store.transport.set(transport);
+        store
     }
 
     /// The account as registered at `directory_url`, registering it
@@ -109,15 +123,18 @@ impl AccountStore {
         directory_url: &str,
         email: Option<&str>,
     ) -> anyhow::Result<Registration> {
-        let der = self.key_der().await?;
-        let key = Key::from_pkcs8_der(PrivatePkcs8KeyDer::from(der.as_slice()))
-            .context("parsing ACME account key")?;
-        let pkcs8 = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(der));
+        let key = self.key().await?;
+        let transport = self
+            .transport
+            .get_or_try_init(|| async {
+                HttpsTransport::try_new()
+                    .map(|t| Arc::new(t) as Arc<dyn Transport>)
+            })
+            .await?
+            .clone();
         tracing::info!(target: TARGET, directory = directory_url,
             "registering ACME account key");
-        let (account, _creds) = Account::builder()
-            .context("building ACME account")?
-            .create_from_key((key, pkcs8), directory_url.to_owned())
+        let account = Account::register(transport, key, directory_url)
             .await
             .context("registering ACME account")?;
 
@@ -129,7 +146,7 @@ impl AccountStore {
             if let Err(e) = account.update_contacts(&[&mailto]).await {
                 tracing::warn!(target: TARGET,
                     directory = directory_url, email,
-                    "could not set ACME account contact: {e}");
+                    "could not set ACME account contact: {e:#}");
             }
         }
 
@@ -139,20 +156,19 @@ impl AccountStore {
         })
     }
 
-    async fn key_der(&self) -> anyhow::Result<Vec<u8>> {
-        let der = self
+    async fn key(&self) -> anyhow::Result<Arc<AccountKey>> {
+        let key = self
             .key
             .get_or_try_init(|| async {
                 let key_path = self.key_path.clone();
-                let legacy_path = self.legacy_path.clone();
                 tokio::task::spawn_blocking(move || {
-                    load_or_create_key(&key_path, &legacy_path)
+                    load_or_create_key(&key_path).map(Arc::new)
                 })
                 .await
                 .context("account key task")?
             })
             .await?;
-        Ok(der.clone())
+        Ok(key.clone())
     }
 }
 
@@ -165,71 +181,32 @@ fn contact_conflicts(
     matches!((registered, requested), (Some(a), Some(b)) if a != b)
 }
 
-/// Load the account key from `key_path`, lifting it out of the legacy
-/// credentials file or generating a fresh one when absent.  Returns
-/// PKCS#8 DER.
-fn load_or_create_key(
-    key_path: &Path,
-    legacy_path: &Path,
-) -> anyhow::Result<Vec<u8>> {
+/// Load the account key from `key_path`, generating and persisting a
+/// fresh one when the file is absent.  A file that is there but does
+/// not hold a P-384 key is an error, not a cue to replace it: it is
+/// somebody's account.
+fn load_or_create_key(key_path: &Path) -> anyhow::Result<AccountKey> {
     if key_path.exists() {
         let pem = std::fs::read(key_path).with_context(|| {
             format!("reading ACME account key {}", key_path.display())
         })?;
-        return pkcs8_der_from_pem(&pem).with_context(|| {
+        return AccountKey::try_from_pem(&pem).with_context(|| {
             format!("parsing ACME account key {}", key_path.display())
         });
     }
 
-    let (der, origin) = if legacy_path.exists() {
-        let json = std::fs::read_to_string(legacy_path).with_context(|| {
-            format!("reading {}", legacy_path.display())
-        })?;
-        let creds: AccountCredentials = serde_json::from_str(&json)
-            .with_context(|| {
-                format!("parsing legacy {}", legacy_path.display())
-            })?;
-        (creds.private_key().secret_pkcs8_der().to_vec(), "migrated")
-    } else {
-        let (_, pkcs8) =
-            Key::generate_pkcs8().context("generating ACME account key")?;
-        (pkcs8.secret_pkcs8_der().to_vec(), "generated")
-    };
-
+    let (key, pem) = AccountKey::generate()?;
     if let Some(parent) = key_path.parent() {
         std::fs::create_dir_all(parent).with_context(|| {
             format!("creating {}", parent.display())
         })?;
     }
-    write_private_file(key_path, pem_from_pkcs8_der(&der).as_bytes())
-        .with_context(|| {
-            format!("writing ACME account key {}", key_path.display())
-        })?;
-    tracing::info!(target: TARGET, path = %key_path.display(), origin,
-        "ACME account key");
-    Ok(der)
-}
-
-/// Wrap PKCS#8 DER in a `PRIVATE KEY` PEM block.
-fn pem_from_pkcs8_der(der: &[u8]) -> String {
-    let b64 = BASE64_STANDARD.encode(der);
-    let mut pem = String::from("-----BEGIN PRIVATE KEY-----\n");
-    for line in b64.as_bytes().chunks(64) {
-        // chunks of ASCII base64 are always valid UTF-8
-        pem.push_str(std::str::from_utf8(line).unwrap_or_default());
-        pem.push('\n');
-    }
-    pem.push_str("-----END PRIVATE KEY-----\n");
-    pem
-}
-
-/// Extract PKCS#8 DER from a PEM file holding exactly one private key.
-fn pkcs8_der_from_pem(pem: &[u8]) -> anyhow::Result<Vec<u8>> {
-    use rustls::pki_types::pem::PemObject as _;
-    match PrivateKeyDer::from_pem_slice(pem)? {
-        PrivateKeyDer::Pkcs8(k) => Ok(k.secret_pkcs8_der().to_vec()),
-        _ => bail!("expected a PKCS#8 PRIVATE KEY block"),
-    }
+    write_private_file(key_path, &pem).with_context(|| {
+        format!("writing ACME account key {}", key_path.display())
+    })?;
+    tracing::info!(target: TARGET, path = %key_path.display(),
+        "generated new P-384 ACME account key");
+    Ok(key)
 }
 
 fn write_private_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
@@ -256,11 +233,7 @@ fn write_private_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use base64::prelude::BASE64_URL_SAFE_NO_PAD;
-
-    fn fresh_der() -> Vec<u8> {
-        Key::generate_pkcs8().unwrap().1.secret_pkcs8_der().to_vec()
-    }
+    use crate::cert::acme_client::testca::{DIRECTORY, TestCa};
 
     #[cfg(unix)]
     fn mode_of(p: &Path) -> u32 {
@@ -268,93 +241,76 @@ mod tests {
         std::fs::metadata(p).unwrap().permissions().mode() & 0o777
     }
 
-    #[test]
-    fn pem_round_trips_der() {
-        let der = fresh_der();
-        let pem = pem_from_pkcs8_der(&der);
-        assert!(pem.starts_with("-----BEGIN PRIVATE KEY-----\n"));
-        assert!(pem.lines().all(|l| l.len() <= 64));
-        assert_eq!(pkcs8_der_from_pem(pem.as_bytes()).unwrap(), der);
-    }
+    /// The P-256 account key an earlier release left behind.
+    const LEGACY_P256_PEM: &[u8] = b"-----BEGIN PRIVATE KEY-----\n\
+        MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgB/aOoz3xdXpnb+Lo\n\
+        CU2H3nmI++86daKltGQhtGxvZx2hRANCAASBCk2N7Q+ISt+ES+2Y41DC8Mda5nLA\n\
+        pWG6nFqW9J5Xjltl1H7ZhXux5qvmVTkhr97/ckCgUuHfO9Kqc5hs9EPl\n\
+        -----END PRIVATE KEY-----\n";
 
     #[test]
-    fn pem_without_key_is_an_error() {
-        assert!(pkcs8_der_from_pem(b"not a pem").is_err());
-    }
-
-    #[test]
-    fn generates_key_when_nothing_exists() {
+    fn generates_a_p384_key_when_nothing_exists() {
         let dir = tempfile::tempdir().unwrap();
-        let key_path = dir.path().join("acme").join("account-key.pem");
-        let legacy = dir.path().join("acme_account.json");
+        let key_path = dir.path().join("acme").join("account-p384.pem");
 
-        let first = load_or_create_key(&key_path, &legacy).unwrap();
+        let first = load_or_create_key(&key_path).unwrap();
         assert!(key_path.exists());
-        assert!(!legacy.exists());
         #[cfg(unix)]
         assert_eq!(mode_of(&key_path), 0o600);
-        // Key::from_pkcs8_der accepting it proves it is a usable key.
-        Key::from_pkcs8_der(PrivatePkcs8KeyDer::from(first.as_slice()))
+        // 48-byte coordinates: P-384, whatever the file is called.
+        let token = first.key_authorization("t");
+        let second = load_or_create_key(&key_path).unwrap();
+        assert_eq!(
+            token.as_str(),
+            second.key_authorization("t").as_str(),
+            "a restart must find the same account"
+        );
+    }
+
+    #[test]
+    fn legacy_p256_files_are_ignored_and_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let acme = dir.path().join("acme");
+        std::fs::create_dir_all(&acme).unwrap();
+        let old_key = acme.join("account-key.pem");
+        let old_json = dir.path().join("acme_account.json");
+        std::fs::write(&old_key, LEGACY_P256_PEM).unwrap();
+        std::fs::write(&old_json, b"{\"legacy\":true}").unwrap();
+
+        let store = AccountStore::new(dir.path());
+        load_or_create_key(&store.key_path).unwrap();
+
+        assert!(store.key_path.exists());
+        assert_ne!(store.key_path, old_key);
+        assert_eq!(std::fs::read(&old_key).unwrap(), LEGACY_P256_PEM);
+        assert_eq!(std::fs::read(&old_json).unwrap(), b"{\"legacy\":true}");
+    }
+
+    #[test]
+    fn a_p256_key_at_the_new_path_is_an_error_not_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let key_path = dir.path().join("account-p384.pem");
+        std::fs::write(&key_path, LEGACY_P256_PEM).unwrap();
+        assert!(load_or_create_key(&key_path).is_err());
+        assert_eq!(std::fs::read(&key_path).unwrap(), LEGACY_P256_PEM);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tightens_mode_on_existing_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("k.pem");
+        std::fs::write(&p, b"old").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644))
             .unwrap();
-
-        let second = load_or_create_key(&key_path, &legacy).unwrap();
-        assert_eq!(first, second);
-    }
-
-    fn legacy_json(der: &[u8]) -> String {
-        format!(
-            r#"{{"id":"https://acme.example/acct/1",
-                 "key_pkcs8":"{}",
-                 "directory":"https://acme.example/directory"}}"#,
-            BASE64_URL_SAFE_NO_PAD.encode(der)
-        )
+        write_private_file(&p, b"new").unwrap();
+        assert_eq!(mode_of(&p), 0o600);
+        assert_eq!(std::fs::read(&p).unwrap(), b"new");
     }
 
     #[test]
-    fn migrates_key_from_legacy_credentials() {
-        let dir = tempfile::tempdir().unwrap();
-        let key_path = dir.path().join("acme").join("account-key.pem");
-        let legacy = dir.path().join("acme_account.json");
-        let der = fresh_der();
-        std::fs::write(&legacy, legacy_json(&der)).unwrap();
-
-        let got = load_or_create_key(&key_path, &legacy).unwrap();
-        assert_eq!(got, der);
-        assert_eq!(pkcs8_der_from_pem(&std::fs::read(&key_path).unwrap())
-            .unwrap(), der);
-        // Left behind on purpose so a downgrade still finds it.
-        assert!(legacy.exists());
-    }
-
-    #[test]
-    fn pem_wins_over_legacy_when_both_exist() {
-        let dir = tempfile::tempdir().unwrap();
-        let key_path = dir.path().join("acme").join("account-key.pem");
-        let legacy = dir.path().join("acme_account.json");
-        let pem_der = fresh_der();
-        let legacy_der = fresh_der();
-        std::fs::create_dir_all(key_path.parent().unwrap()).unwrap();
-        std::fs::write(&key_path, pem_from_pkcs8_der(&pem_der)).unwrap();
-        std::fs::write(&legacy, legacy_json(&legacy_der)).unwrap();
-
-        let got = load_or_create_key(&key_path, &legacy).unwrap();
-        assert_eq!(got, pem_der);
-    }
-
-    #[test]
-    fn unparseable_legacy_is_an_error_not_a_new_key() {
-        let dir = tempfile::tempdir().unwrap();
-        let key_path = dir.path().join("acme").join("account-key.pem");
-        let legacy = dir.path().join("acme_account.json");
-        std::fs::write(&legacy, "{").unwrap();
-        // Silently generating a new key here would orphan the
-        // operator's real account; surface the problem instead.
-        assert!(load_or_create_key(&key_path, &legacy).is_err());
-        assert!(!key_path.exists());
-    }
-
-    #[test]
-    fn contact_conflict_rules() {
+    fn contact_conflict_only_when_both_set_and_different() {
         assert!(!contact_conflicts(None, None));
         assert!(!contact_conflicts(Some("a@x"), None));
         assert!(!contact_conflicts(None, Some("a@x")));
@@ -363,15 +319,36 @@ mod tests {
     }
 
     #[test]
-    fn store_paths_follow_state_dir() {
+    fn store_path_follows_state_dir() {
         let store = AccountStore::new(Path::new("/var/lib/hs"));
         assert_eq!(
             store.key_path,
-            Path::new("/var/lib/hs/acme/account-key.pem")
+            Path::new("/var/lib/hs/acme/account-p384.pem")
         );
-        assert_eq!(
-            store.legacy_path,
-            Path::new("/var/lib/hs/acme_account.json")
-        );
+    }
+
+    #[tokio::test]
+    async fn registers_once_per_directory_and_sets_the_contact() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca = Arc::new(TestCa::new());
+        let store = AccountStore::with_transport(dir.path(), ca.clone());
+
+        let a = store.account(DIRECTORY, Some("ops@example.com")).await;
+        let b = store.account(DIRECTORY, Some("ops@example.com")).await;
+        assert!(Arc::ptr_eq(&a.unwrap(), &b.unwrap()));
+        assert_eq!(ca.account_count(), 1);
+        assert_eq!(ca.contacts(), ["mailto:ops@example.com"]);
+    }
+
+    #[tokio::test]
+    async fn a_restart_finds_the_same_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca = Arc::new(TestCa::new());
+        for _ in 0..2 {
+            // A new store is a new process: same key file, no cache.
+            let store = AccountStore::with_transport(dir.path(), ca.clone());
+            store.account(DIRECTORY, None).await.unwrap();
+        }
+        assert_eq!(ca.account_count(), 1);
     }
 }

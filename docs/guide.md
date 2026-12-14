@@ -502,8 +502,8 @@ A few things to know:
 
 - [`state-dir`](reference.md#state-dir) is required for ACME --
   it's where the account key and issued certificates persist.  There
-  is one account key per server, registered automatically with every
-  ACME directory your certificates use.
+  is one account key per server, a P-384 key, registered
+  automatically with every ACME directory your certificates use.
 - The port-80 listener must be reachable from Let's Encrypt for
   the HTTP-01 challenge to succeed.  Hypershunt intercepts
   `/.well-known/acme-challenge/...` automatically.
