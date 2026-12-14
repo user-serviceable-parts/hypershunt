@@ -11,7 +11,7 @@ hypershunt - HTTP server and reverse proxy
 
 # DESCRIPTION
 
-**hypershunt** is a lightweight HTTP/HTTPS server and reverse proxy. It supports virtual host routing, automatic TLS via Let's Encrypt, static file serving, HTTP redirects, configurable timeouts, and ES256 JWT session authentication.
+**hypershunt** is a lightweight HTTP/HTTPS server and reverse proxy. It supports virtual host routing, automatic TLS via Let's Encrypt, static file serving, HTTP redirects, configurable timeouts, and ES384 JWT session authentication.
 
 Configuration is read from a KDL file (default: *hypershunt.kdl* in the working directory). All sockets are bound before privileges are dropped, so **hypershunt** can be started as root to bind ports 80 and 443 and will then switch to an unprivileged user as specified in the configuration.
 
@@ -53,7 +53,7 @@ See the configuration reference for the full directive list: [](https://github.c
 Default system-wide configuration file when **hypershunt** is installed as a service.
 
 */var/lib/hypershunt/*  
-Default state directory for ACME account keys, issued certificates, and JWT signing keys (set via **server state-dir** in the configuration). The JWT EC private key is stored at */var/lib/hypershunt/jwt/ec-key.pem* and generated on first startup with mode 0600.
+Default state directory for ACME account keys, issued certificates, and JWT signing keys (set via **server state-dir** in the configuration). The JWT EC private key is stored at */var/lib/hypershunt/jwt/es384-key.pem* and generated on first startup with mode 0600.
 
 */var/www/hypershunt/*  
 Default document root served by the packaged configuration.

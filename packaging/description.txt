@@ -22,7 +22,7 @@ control.
  Security and access control:
   * HTTP Basic authentication via PAM or LDAP
   * Subrequest auth (nginx auth_request style)
-  * JWT session cookies (ES256, JWKS endpoint)
+  * JWT session cookies (ES384, JWKS endpoint)
   * Firewall-style policy blocks: IP ranges, users, groups, countries
   * Privilege drop — binds ports < 1024 as root, then runs unprivileged
   * Per-location header injection with dynamic variables

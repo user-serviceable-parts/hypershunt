@@ -133,7 +133,7 @@ previous TLS stack and do not yet offer post-quantum key exchange.
 | CNSA 2.0 and CNSA 1.0 TLS profiles | draft-becker-cnsa2-tls-profile, RFC 9151 |
 | ACME (HTTP-01, DNS-01, TLS-ALPN-01) | RFC 8555, RFC 8737 |
 | OCSP stapling            | RFC 6066 §8 |
-| JWT (ES256) / JWS / JWK / JWK thumbprint | RFC 7519, RFC 7515, RFC 7517, RFC 7638 |
+| JWT (ES384) / JWS / JWK / JWK thumbprint | RFC 7519, RFC 7515, RFC 7517, RFC 7638 |
 | OAuth 2.0 PKCE, token revocation, resource indicators, `iss` param | RFC 7636, RFC 7009, RFC 8707, RFC 9207 |
 | OpenID Connect 1.0 + back-channel logout | OIDC Core, OIDC Back-Channel Logout |
 | HAProxy PROXY protocol v1 / v2 | HAProxy spec |

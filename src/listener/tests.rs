@@ -1482,8 +1482,8 @@ index-file "index.html";
             "JWKS must contain EC key, got: {text}",
         );
         assert!(
-            text.contains("\"crv\":\"P-256\""),
-            "JWKS must name P-256, got: {text}",
+            text.contains("\"crv\":\"P-384\""),
+            "JWKS must name P-384, got: {text}",
         );
     }
 

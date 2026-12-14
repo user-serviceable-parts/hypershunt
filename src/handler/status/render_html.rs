@@ -1028,7 +1028,7 @@ fn auth_section(auth: Option<&AuthDesc>) -> String {
     let jwt_row = if a.has_jwt_session {
         let secs = a.jwt_validity_secs.unwrap_or(0);
         format!(
-            r#"<tr><td style="color:var(--muted)">Session</td><td>JWT (ES256, {})</td></tr>"#,
+            r#"<tr><td style="color:var(--muted)">Session</td><td>JWT (ES384, {})</td></tr>"#,
             fmt_duration_secs(secs)
         )
     } else if let Some(v) = a.jwt_validity_secs {
@@ -1924,7 +1924,7 @@ mod tests {
         };
         let html = auth_section(Some(&a));
         assert!(html.contains("Session"));
-        assert!(html.contains("JWT (ES256, 1h 0m)"));
+        assert!(html.contains("JWT (ES384, 1h 0m)"));
     }
 
     #[test]
