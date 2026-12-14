@@ -1717,7 +1717,7 @@ default page size.
 credential-backend login for a signed cookie that's valid for
 the next request without re-authenticating.  The wrapped backend
 runs once (Basic auth login); subsequent requests are validated
-by ES256 signature check alone — no PAM/LDAP/file lookup per
+by ES384 signature check alone — no PAM/LDAP/file lookup per
 request.
 
 ```kdl
@@ -1744,7 +1744,7 @@ for OIDC) also carry the prefix
 2. Browser sends `Authorization: Basic <user:pass>`.  Hypershunt runs
    the inner backend (e.g. LDAP bind).  On success, hypershunt sets a
    `Set-Cookie: <cookie-name>=<JWT>` header on the response.
-3. Future requests carry the cookie.  Hypershunt verifies the ES256
+3. Future requests carry the cookie.  Hypershunt verifies the ES384
    signature locally (no backend hit) and uses the embedded
    username + groups.
 4. When the JWT's `exp` passes, the cookie is rejected; the
@@ -1772,20 +1772,29 @@ issuing and hypershunt just verifies.
 
 ### JWKS
 
-Hypershunt publishes its current ES256 public key at
+Hypershunt publishes its current ES384 (P-384) public key at
 `/.well-known/jwks.json` on every vhost regardless of the
 config.  Peers that want to verify hypershunt-issued tokens can
 fetch the JWKS and cache it.
 
-The signing key lives at `{state-dir}/jwt/ec-key.pem`.  Hypershunt
-generates it on first start if absent; the file mode is governed
-by [`cert-key-mode`](reference.md#cert-key-mode) (default
+The signing key lives at `{state-dir}/jwt/es384-key.pem`.
+Hypershunt generates it on first start if absent; the file mode is
+governed by [`cert-key-mode`](reference.md#cert-key-mode) (default
 `0600`).
+
+Releases up to 1.6 signed ES256 with a P-256 key at
+`{state-dir}/jwt/ec-key.pem`.  That file is no longer read.  On
+the first start after upgrading, hypershunt generates the P-384 key,
+cookies issued under the old key stop matching and their holders
+sign in once more, and anything that verifies hypershunt-issued
+tokens from the JWKS must accept ES384.  The old file is left
+in place and can be deleted.
 
 ### Key rotation
 
 Manual rotation: stop hypershunt, replace
-`{state-dir}/jwt/ec-key.pem`, restart.  Outstanding cookies are
+`{state-dir}/jwt/es384-key.pem` (a PKCS#8 P-384 key, or nothing
+at all to have one generated), restart.  Outstanding cookies are
 invalidated; clients re-authenticate on next request.  There's
 no built-in rotation schedule today.
 

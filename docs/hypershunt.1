@@ -20,7 +20,7 @@ hypershunt \- HTTP server and reverse proxy
 is a lightweight HTTP/HTTPS server and reverse proxy.
 It supports virtual host routing, automatic TLS via Let\(aqs Encrypt,
 static file serving, HTTP redirects, configurable timeouts, and
-ES256 JWT session authentication.
+ES384 JWT session authentication.
 .PP
 Configuration is read from a KDL file (default:
 .I hypershunt.kdl
@@ -127,7 +127,7 @@ and JWT signing keys (set via
 .B server state\-dir
 in the configuration).
 The JWT EC private key is stored at
-.I /var/lib/hypershunt/jwt/ec\-key.pem
+.I /var/lib/hypershunt/jwt/es384\-key.pem
 and generated on first startup with mode 0600.
 .TP
 .I /var/www/hypershunt/

@@ -147,7 +147,7 @@ needed:
 | `acme/account-key.pem` | The ACME account key (mode 0600).  One per server; it is registered with each ACME directory the configuration uses. |
 | `certs/<name>/` | Issued certificate and key per [`tls "acme"`](#tls-acme) slot (see [`name`](#name-acme)). |
 | `ocsp/` | Cached OCSP staples. |
-| `jwt/ec-key.pem` | ES256 signing key for [`auth "jwt"`](#auth-jwt) cookies. |
+| `jwt/es384-key.pem` | ES384 (P-384) signing key for [`auth "jwt"`](#auth-jwt) cookies. |
 
 Releases before the `acme/` layout stored the account as
 `acme_account.json` at the top level.  On first start the key is
@@ -824,7 +824,7 @@ Per-subrequest timeout (seconds).
 Two modes:
 
 - **Standalone** — no `backend=` property.  Validates incoming
-  ES256 JWTs presented as a `Cookie:` (named by
+  ES384 JWTs presented as a `Cookie:` (named by
   [`cookie-name`](#cookie-name)) or `Authorization: Bearer <jwt>`.
   No new tokens are issued; useful when a peer service does the
   issuing and hypershunt just verifies.
@@ -839,8 +839,9 @@ Two modes:
   same prefix (`subrequest-forward-header`, `oidc-scope`).
 
 JWT mode requires [`state-dir`](#state-dir).  Hypershunt stores the
-signing key at `{state-dir}/jwt/ec-key.pem`, generating it on
-first start.  The JWKS document is served at
+signing key, a P-384 key, at `{state-dir}/jwt/es384-key.pem`,
+generating it on first start.  Tokens are signed and accepted
+with ES384 only.  The JWKS document is served at
 `/.well-known/jwks.json` on every vhost.
 
 ```kdl

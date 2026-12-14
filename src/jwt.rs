@@ -1,9 +1,15 @@
-// JWT issuance and validation using ES256 (ECDSA P-256 + SHA-256).
+// JWT issuance and validation using ES384 (ECDSA P-384 + SHA-384).
 //
-// Keys are stored as PKCS#8 PEM in {state_dir}/jwt/ec-key.pem and
+// Keys are stored as PKCS#8 PEM in {state_dir}/jwt/es384-key.pem and
 // generated on first startup.  The corresponding public key is served
 // as a JWKS document at /.well-known/jwks.json so that any client can
 // verify tokens without holding the private key.
+//
+// Releases before the P-384 floor signed ES256 with a P-256 key at
+// {state_dir}/jwt/ec-key.pem.  That file is neither read nor touched:
+// the first start on this version generates the P-384 key beside it,
+// old cookies stop matching by `kid` and their holders sign in again,
+// and a downgrade finds its key where it left it.
 //
 // Two operating modes:
 //   Session  (inner = Some): validates JWT cookie first, falls back to
@@ -19,9 +25,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::anyhow;
 use base64::Engine as _;
-use scytale::hash::{Hash as _, sha2::Sha256};
+use scytale::hash::{Hash as _, sha2::Sha256, sha2::Sha384};
 use scytale::random::CtrDrbg;
-use scytale::sig::ecdsa::p256::{self, PrivateKey, PublicKey};
+use scytale::sig::ecdsa::p384::{self, PrivateKey, PublicKey};
 
 use crate::auth::{Authenticator, Identity};
 
@@ -46,6 +52,15 @@ pub enum JwtResult {
     /// `None` in the public `validate()` return.
     NotMine,
 }
+
+/// JWS algorithm and JWK curve of every token issued and accepted.
+const ALG: &str = "ES384";
+const CRV: &str = "P-384";
+
+/// Signing key file under `{state_dir}/jwt/`.  Named for the
+/// algorithm so it cannot be mistaken for, or collide with, the
+/// `ec-key.pem` earlier releases wrote.
+const KEY_FILE: &str = "es384-key.pem";
 
 const B64: base64::engine::general_purpose::GeneralPurpose =
     base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -91,8 +106,9 @@ pub struct JwtManager {
 }
 
 impl JwtManager {
-    /// Load the EC key from `{state_dir}/jwt/ec-key.pem`, generating
-    /// and persisting a fresh P-256 key if the file does not exist.
+    /// Load the EC key from `{state_dir}/jwt/es384-key.pem`,
+    /// generating and persisting a fresh P-384 key if the file does
+    /// not exist.
     pub fn load_or_generate(
         state_dir: &Path,
         config: JwtConfig,
@@ -102,7 +118,7 @@ impl JwtManager {
         std::fs::create_dir_all(&key_dir).map_err(|e| {
             anyhow!("creating jwt key dir {}: {e}", key_dir.display())
         })?;
-        let key_path = key_dir.join("ec-key.pem");
+        let key_path = key_dir.join(KEY_FILE);
 
         let ctx = scytale::Context::default();
         let mut rng = CtrDrbg::from_system(ctx)
@@ -117,7 +133,7 @@ impl JwtManager {
         } else {
             let key = PrivateKey::generate(ctx, &mut rng)
                 .map_err(|e| anyhow!("generating jwt key: {e}"))?;
-            let mut pem = [0u8; p256::PEM_SIZE];
+            let mut pem = [0u8; p384::PEM_SIZE];
             let n = key
                 .pem_bytes(&mut pem)
                 .map_err(|e| anyhow!("encoding jwt key: {e}"))?;
@@ -126,7 +142,7 @@ impl JwtManager {
             })?;
             tracing::info!(
                 path = %key_path.display(),
-                "generated new EC key"
+                "generated new P-384 JWT signing key"
             );
             key
         };
@@ -201,22 +217,26 @@ impl JwtManager {
                 Ok(v) => v,
                 Err(_) => return JwtResult::Invalid,
             };
-        if header.get("alg").and_then(|v| v.as_str()) != Some("ES256") {
-            tracing::debug!("unexpected algorithm in header");
-            return JwtResult::Invalid;
-        }
+        // `kid` before `alg`: a cookie from the retired ES256 key
+        // names another key, and must read as "not ours" rather than
+        // as a forgery -- every signed-in user carries one across the
+        // upgrade, and Invalid is a security event.
         if header.get("kid").and_then(|v| v.as_str()) != Some(self.kid.as_str())
         {
             tracing::debug!("kid mismatch (not our token)");
             return JwtResult::NotMine;
         }
+        if header.get("alg").and_then(|v| v.as_str()) != Some(ALG) {
+            tracing::debug!("unexpected algorithm in header");
+            return JwtResult::Invalid;
+        }
 
-        // Verify the ES256 signature over header.payload.
+        // Verify the ES384 signature over header.payload.
         let sig_bytes = match B64.decode(sig_b64) {
             Ok(b) => b,
             Err(_) => return JwtResult::Invalid,
         };
-        let sig: [u8; p256::SIGNATURE_SIZE] = match sig_bytes.try_into() {
+        let sig: [u8; p384::SIGNATURE_SIZE] = match sig_bytes.try_into() {
             Ok(s) => s,
             Err(_) => return JwtResult::Invalid,
         };
@@ -224,7 +244,7 @@ impl JwtManager {
         if self
             .private_key
             .public_key()
-            .verify::<Sha256>(signed_input.as_bytes(), &sig)
+            .verify::<Sha384>(signed_input.as_bytes(), &sig)
             .is_err()
         {
             tracing::debug!("signature verification failed");
@@ -286,7 +306,7 @@ impl JwtManager {
         let exp = now + self.config.validity_secs;
 
         let header = serde_json::json!({
-            "alg": "ES256",
+            "alg": ALG,
             "typ": "JWT",
             "kid": self.kid,
         });
@@ -307,7 +327,7 @@ impl JwtManager {
         let sig = {
             let mut rng = self.rng.lock().unwrap_or_else(|e| e.into_inner());
             self.private_key
-                .sign::<Sha256, _>(&mut *rng, signed_input.as_bytes())
+                .sign::<Sha384, _>(&mut *rng, signed_input.as_bytes())
                 .map_err(|e| anyhow!("signing jwt: {e}"))?
         };
         let s = B64.encode(sig);
@@ -339,9 +359,9 @@ impl JwtManager {
         serde_json::to_string(&serde_json::json!({
             "keys": [{
                 "kty": "EC",
-                "crv": "P-256",
+                "crv": CRV,
                 "use": "sig",
-                "alg": "ES256",
+                "alg": ALG,
                 "kid": self.kid,
                 "x":   x,
                 "y":   y,
@@ -392,24 +412,26 @@ fn extract_token(
     None
 }
 
-/// Compute the RFC 7638 JWK Thumbprint for a P-256 public key.
+/// Compute the RFC 7638 JWK Thumbprint for a P-384 public key.
 /// This is the base64url-encoded SHA-256 of the canonical JSON
 /// containing only the required members in alphabetical order.
+/// SHA-256 here is the thumbprint's own hash, fixed by the RFC and
+/// independent of the key's curve.
 fn compute_kid(key: &PublicKey) -> String {
     let (x, y) = jwk_coordinates(key);
     // Members must be in alphabetical order (RFC 7638 s.3).
     let thumbprint_input =
-        format!(r#"{{"crv":"P-256","kty":"EC","x":"{x}","y":"{y}"}}"#);
+        format!(r#"{{"crv":"{CRV}","kty":"EC","x":"{x}","y":"{y}"}}"#);
     let ctx = scytale::Context::default();
     let hash = Sha256::digest(ctx, thumbprint_input.as_bytes());
     B64.encode(hash)
 }
 
-/// The base64url `x` and `y` JWK members of a P-256 public key,
+/// The base64url `x` and `y` JWK members of a P-384 public key,
 /// split out of its uncompressed SEC 1 encoding (`0x04 || x || y`).
 fn jwk_coordinates(key: &PublicKey) -> (String, String) {
     let sec1 = key.sec1_bytes();
-    let (x, y) = sec1[1..].split_at(p256::KEY_SIZE);
+    let (x, y) = sec1[1..].split_at(p384::KEY_SIZE);
     (B64.encode(x), B64.encode(y))
 }
 
@@ -492,29 +514,39 @@ mod tests {
         assert_eq!(got.groups, vec!["admins"]);
     }
 
-    /// A P-256 key as OpenSSL writes it (`openssl genpkey -algorithm
-    /// EC`), which is also the PKCS#8 form earlier hypershunt
-    /// versions persisted at `jwt/ec-key.pem`; the matching public
-    /// key from `openssl pkey -pubout`.
+    /// A P-384 key as OpenSSL writes it (`openssl genpkey -algorithm
+    /// EC -pkeyopt ec_paramgen_curve:P-384`), which is also the PKCS#8
+    /// form persisted at `jwt/es384-key.pem`; the matching public key
+    /// from `openssl pkey -pubout`.
     const OPENSSL_PEM: &[u8] = b"-----BEGIN PRIVATE KEY-----\n\
+        MIG2AgEAMBAGByqGSM49AgEGBSuBBAAiBIGeMIGbAgEBBDCzTsPek4hdta2rhscp\n\
+        9rIY1wZBOFvDH1b6pdcql7egj686jLFj0iIHZfi+Vw6Y1BWhZANiAAQQdv/omHT/\n\
+        bHN3R3I6DndN2teKTXbnMKPx4sgq8bbTst6xI3PE6GipyPRTL2ksJnHoeGqJtnny\n\
+        4cBaJ8XTeVtaUVkxyt7E1yRStxO/xuqExuALWSsJQU0TXzCxGhEjZU4=\n\
+        -----END PRIVATE KEY-----\n";
+    const OPENSSL_PUBLIC_PEM: &[u8] = b"-----BEGIN PUBLIC KEY-----\n\
+        MHYwEAYHKoZIzj0CAQYFK4EEACIDYgAEEHb/6Jh0/2xzd0dyOg53TdrXik125zCj\n\
+        8eLIKvG207LesSNzxOhoqcj0Uy9pLCZx6HhqibZ58uHAWifF03lbWlFZMcrexNck\n\
+        UrcTv8bqhMbgC1krCUFNE18wsRoRI2VO\n\
+        -----END PUBLIC KEY-----\n";
+
+    /// The P-256 key file an earlier release left at
+    /// `jwt/ec-key.pem`.
+    const LEGACY_P256_PEM: &[u8] = b"-----BEGIN PRIVATE KEY-----\n\
         MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgB/aOoz3xdXpnb+Lo\n\
         CU2H3nmI++86daKltGQhtGxvZx2hRANCAASBCk2N7Q+ISt+ES+2Y41DC8Mda5nLA\n\
         pWG6nFqW9J5Xjltl1H7ZhXux5qvmVTkhr97/ckCgUuHfO9Kqc5hs9EPl\n\
         -----END PRIVATE KEY-----\n";
-    const OPENSSL_PUBLIC_PEM: &[u8] = b"-----BEGIN PUBLIC KEY-----\n\
-        MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEgQpNje0PiErfhEvtmONQwvDHWuZy\n\
-        wKVhupxalvSeV45bZdR+2YV7sear5lU5Ia/e/3JAoFLh3zvSqnOYbPRD5Q==\n\
-        -----END PUBLIC KEY-----\n";
 
     #[test]
     fn existing_pkcs8_key_file_is_loaded_not_replaced() {
-        // An upgrade must keep the deployment's key: tokens issued by
-        // the previous binary stay valid and the JWKS does not change
-        // under clients that cached it.
+        // A restart must keep the deployment's key: tokens issued
+        // before it stay valid and the JWKS does not change under
+        // clients that cached it.
         let tmp = TempDir::new().unwrap();
         let dir = tmp.path().join("jwt");
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("ec-key.pem");
+        let path = dir.join(KEY_FILE);
         std::fs::write(&path, OPENSSL_PEM).unwrap();
 
         let mgr = test_manager(&tmp);
@@ -530,6 +562,72 @@ mod tests {
         // And it signs: a token from the loaded key validates.
         let token = mgr.issue(&identity("carol")).unwrap();
         assert!(matches!(mgr.validate_token(&token), JwtResult::Valid(_)));
+    }
+
+    #[test]
+    fn legacy_p256_key_file_is_ignored_and_untouched() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("jwt");
+        std::fs::create_dir_all(&dir).unwrap();
+        let legacy = dir.join("ec-key.pem");
+        std::fs::write(&legacy, LEGACY_P256_PEM).unwrap();
+
+        // Starting up neither trips over the P-256 file nor adopts
+        // it: a fresh P-384 key appears beside it.
+        let mgr = test_manager(&tmp);
+        assert!(dir.join(KEY_FILE).exists());
+        assert_eq!(std::fs::read(&legacy).unwrap(), LEGACY_P256_PEM);
+        let jwks: serde_json::Value =
+            serde_json::from_str(&mgr.jwks_json()).unwrap();
+        assert_eq!(jwks["keys"][0]["crv"], "P-384");
+    }
+
+    /// A token with the given header, a plausible payload and a
+    /// signature of the right length that verifies under no key.
+    fn forged_token(header: serde_json::Value) -> String {
+        let h = B64.encode(header.to_string());
+        let p = B64.encode(r#"{"sub":"mallory","exp":99999999999}"#);
+        let s = B64.encode([0u8; p384::SIGNATURE_SIZE]);
+        format!("{h}.{p}.{s}")
+    }
+
+    #[test]
+    fn es256_cookie_from_the_retired_key_is_not_a_failure() {
+        // What every signed-in browser presents after the upgrade.
+        // It must fold to "no token", not to a counted failure.
+        let tmp = TempDir::new().unwrap();
+        let mgr = test_manager(&tmp);
+        let token = forged_token(serde_json::json!({
+            "alg": "ES256", "typ": "JWT", "kid": "the-old-p256-key",
+        }));
+        assert!(matches!(mgr.validate_token(&token), JwtResult::NotMine));
+    }
+
+    #[test]
+    fn wrong_alg_under_our_kid_is_invalid() {
+        let tmp = TempDir::new().unwrap();
+        let mgr = test_manager(&tmp);
+        for alg in ["ES256", "none", "HS384"] {
+            let token = forged_token(serde_json::json!({
+                "alg": alg, "typ": "JWT", "kid": mgr.kid,
+            }));
+            assert!(
+                matches!(mgr.validate_token(&token), JwtResult::Invalid),
+                "{alg}"
+            );
+        }
+    }
+
+    #[test]
+    fn issued_token_is_es384_with_a_96_byte_signature() {
+        let tmp = TempDir::new().unwrap();
+        let mgr = test_manager(&tmp);
+        let token = mgr.issue(&identity("erin")).unwrap();
+        let parts: Vec<&str> = token.split('.').collect();
+        let header: serde_json::Value =
+            serde_json::from_slice(&B64.decode(parts[0]).unwrap()).unwrap();
+        assert_eq!(header["alg"], "ES384");
+        assert_eq!(B64.decode(parts[2]).unwrap().len(), 96);
     }
 
     #[test]
@@ -647,13 +745,13 @@ mod tests {
             serde_json::from_str(&mgr.jwks_json()).unwrap();
         let key = &jwks["keys"][0];
         assert_eq!(key["kty"], "EC");
-        assert_eq!(key["crv"], "P-256");
-        assert_eq!(key["alg"], "ES256");
-        // x and y must decode to 32 bytes.
+        assert_eq!(key["crv"], "P-384");
+        assert_eq!(key["alg"], "ES384");
+        // x and y must decode to 48 bytes.
         let x = B64.decode(key["x"].as_str().unwrap()).unwrap();
         let y = B64.decode(key["y"].as_str().unwrap()).unwrap();
-        assert_eq!(x.len(), 32);
-        assert_eq!(y.len(), 32);
+        assert_eq!(x.len(), 48);
+        assert_eq!(y.len(), 48);
         // kid matches compute_kid.
         let expected_kid = compute_kid(mgr.private_key.public_key());
         assert_eq!(key["kid"].as_str().unwrap(), expected_kid);

@@ -18,7 +18,7 @@ pub enum AuthBackend {
     /// GET is sent with forwarded request headers; HTTP 200 means
     /// authenticated, any other status means anonymous.
     Subrequest(SubrequestAuthConfig),
-    /// Issue and/or validate ES256 JWT session cookies.
+    /// Issue and/or validate ES384 JWT session cookies.
     /// `inner` is the credential back-end used on first login; when
     /// absent, the manager only validates incoming tokens (standalone).
     Jwt {
