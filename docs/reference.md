@@ -298,6 +298,22 @@ cipher suites start with AES-256-GCM, then AES-128-GCM and
 ChaCha20-Poly1305.  A client with none of the preferred algorithms
 still connects.
 
+**Keys hypershunt generates** are never weaker than P-384, whatever
+the profile.  [`tls "acme"`](#tls-acme) requests a P-384
+certificate and [`tls "self-signed"`](#tls-self-signed) makes a
+P-384 key under `"default"` and `"cnsa"`; `"cnsa2"` uses
+ML-DSA-87.  There is no setting for a smaller key.
+
+- An ACME certificate already in the
+  [`state-dir`](#state-dir) on a smaller key (P-256 from an earlier
+  release) is reissued on P-384 at the next start, without waiting
+  for its renewal window.  If that issuance fails the current
+  certificate stays in service and the request is retried.
+- A [`tls "files"`](#tls-files) certificate whose key is below
+  P-384 or RSA 3072 still loads under `"default"`, with a warning
+  in the log at every start and reload.  Replace it; hypershunt
+  cannot.
+
 **`"cnsa"`** and **`"cnsa2"`** follow NSA's Commercial National
 Security Algorithm Suite and refuse everything outside it:
 
@@ -319,8 +335,9 @@ Under a CNSA profile:
   key.  The whole chain should use the profile's algorithms.
 - [`tls "self-signed"`](#tls-self-signed) generates a matching key:
   P-384 for `"cnsa"`, ML-DSA-87 for `"cnsa2"`.
-- [`tls "acme"`](#tls-acme) requests a P-384 certificate under
-  `"cnsa"`.  It is rejected with `"cnsa2"`: no ACME CA issues
+- [`tls "acme"`](#tls-acme) requests a P-384 certificate, as it
+  does under `"default"`.  It is rejected with `"cnsa2"`: no ACME
+  CA issues
   ML-DSA-87 certificates, so use [`tls "files"`](#tls-files) with a
   chain from a CA that does.
 - With [`mtls`](#mtls), client certificates are held to the same

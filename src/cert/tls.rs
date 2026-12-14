@@ -318,6 +318,19 @@ pub fn build_acceptor_with_pair_alpn(
         TlsConfig::Files { cert, key } => {
             let (chain, key) =
                 load_cert_and_key(Path::new(cert), Path::new(key))?;
+            // An operator's certificate is theirs to replace, so
+            // this only says so; refusing would take a site down
+            // on upgrade.
+            if let Some(kind) =
+                chain.first().and_then(leaf_key_below_floor)
+            {
+                tracing::warn!(
+                    cert = %cert,
+                    key = %kind,
+                    "certificate key is below the P-384 / RSA-3072 \
+                     minimum; replace the certificate"
+                );
+            }
             let acc = make_acceptor_from_refs_with_alpn(
                 &chain, &key, &opts, alpn, verifier,
             )?;
@@ -383,17 +396,62 @@ pub(crate) fn build_self_signed_pair(
     })
 }
 
-/// A fresh key of the kind `profile` signs with: P-256 by default,
-/// P-384 where CNSA 1.0 is allowed, ML-DSA-87 where only CNSA 2.0 is.
-/// Used for every certificate hypershunt makes itself.
+/// A fresh key of the kind `profile` signs with: P-384, or ML-DSA-87
+/// where only CNSA 2.0 is allowed.  Used for every certificate
+/// hypershunt makes itself.
+///
+/// The default profile shares P-384 with `cnsa` because P-256 is
+/// under the floor for keys hypershunt holds (see
+/// `leaf_key_below_floor`); there is deliberately no way to ask for
+/// it back.
 pub(crate) fn generate_key_pair(
     profile: CryptoProfile,
 ) -> Result<rcgen::KeyPair, rcgen::Error> {
     rcgen::KeyPair::generate_for(match profile {
-        CryptoProfile::Default => &rcgen::PKCS_ECDSA_P256_SHA256,
-        CryptoProfile::Cnsa => &rcgen::PKCS_ECDSA_P384_SHA384,
+        CryptoProfile::Default | CryptoProfile::Cnsa => {
+            &rcgen::PKCS_ECDSA_P384_SHA384
+        }
         CryptoProfile::Cnsa2 => &rcgen::PKCS_ML_DSA_87,
     })
+}
+
+/// Names the key of `cert` when it is under the floor for keys
+/// hypershunt holds -- P-384 or RSA-3072 -- and returns `None` when
+/// it meets the floor.  A certificate that does not parse, or whose
+/// key is of a kind this does not grade (ML-DSA), also gives `None`:
+/// the callers only act on a positive finding, and loading reports
+/// a broken certificate on its own.
+pub(crate) fn leaf_key_below_floor(
+    cert: &CertificateDer<'_>,
+) -> Option<String> {
+    use x509_parser::prelude::FromDer as _;
+    use x509_parser::public_key::PublicKey;
+
+    const ED25519: &str = "1.3.101.112";
+    let (_, cert) =
+        x509_parser::certificate::X509Certificate::from_der(cert).ok()?;
+    let spki = cert.public_key();
+    if spki.algorithm.algorithm.to_id_string() == ED25519 {
+        return Some("Ed25519".to_owned());
+    }
+    match spki.parsed().ok()? {
+        PublicKey::EC(point) => match point.key_size() {
+            // An encoding x509-parser cannot size; not ours to judge.
+            0 => None,
+            256 => Some("ECDSA P-256".to_owned()),
+            bits if bits < 384 => Some(format!("ECDSA {bits}-bit")),
+            _ => None,
+        },
+        PublicKey::RSA(rsa) => {
+            // DER integers carry a leading zero octet when the top
+            // bit is set; it is not part of the modulus.
+            let zeros =
+                rsa.modulus.iter().take_while(|b| **b == 0).count();
+            let bits = (rsa.modulus.len() - zeros) * 8;
+            (bits < 3072).then(|| format!("RSA {bits}"))
+        }
+        _ => None,
+    }
 }
 
 // Build a TLS acceptor without consuming the cert/key.  This is the
@@ -1039,11 +1097,97 @@ mod tests {
         }
     }
 
+    /// A self-signed pair on a key of `alg`, for the kinds no profile
+    /// generates any more.
+    fn self_signed_with(alg: &'static rcgen::SignatureAlgorithm) -> CertPair {
+        let key = rcgen::KeyPair::generate_for(alg).unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["localhost".into()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        CertPair {
+            chain: vec![CertificateDer::from(cert.der().to_vec())],
+            key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+                key.serialize_der(),
+            )),
+            alpn_store: None,
+            ocsp: Vec::new(),
+        }
+    }
+
+    /// Nothing hypershunt generates is under the floor, whichever
+    /// profile asks.
+    #[test]
+    fn generated_keys_meet_the_floor() {
+        for profile in [
+            CryptoProfile::Default,
+            CryptoProfile::Cnsa,
+            CryptoProfile::Cnsa2,
+        ] {
+            let pair = build_self_signed_pair(profile).unwrap();
+            assert_eq!(
+                leaf_key_below_floor(&pair.chain[0]),
+                None,
+                "{profile}"
+            );
+        }
+        // And the two ECDSA profiles make the same kind of key.
+        for profile in [CryptoProfile::Default, CryptoProfile::Cnsa] {
+            let key = generate_key_pair(profile).unwrap();
+            assert_eq!(key.algorithm(), &rcgen::PKCS_ECDSA_P384_SHA384);
+        }
+    }
+
+    #[test]
+    fn leaf_key_below_floor_names_weak_keys() {
+        let kind = |alg| {
+            leaf_key_below_floor(&self_signed_with(alg).chain[0])
+        };
+        assert_eq!(
+            kind(&rcgen::PKCS_ECDSA_P256_SHA256).as_deref(),
+            Some("ECDSA P-256")
+        );
+        assert_eq!(
+            kind(&rcgen::PKCS_ED25519).as_deref(),
+            Some("Ed25519")
+        );
+        assert_eq!(kind(&rcgen::PKCS_ECDSA_P384_SHA384), None);
+        assert_eq!(kind(&rcgen::PKCS_ECDSA_P521_SHA512), None);
+        assert_eq!(kind(&rcgen::PKCS_ML_DSA_87), None);
+    }
+
+    #[test]
+    fn leaf_key_below_floor_grades_rsa_by_modulus() {
+        for (bits, want) in [
+            (rcgen::RsaKeySize::_2048, Some("RSA 2048")),
+            (rcgen::RsaKeySize::_3072, None),
+        ] {
+            let key = rcgen::KeyPair::generate_rsa_for(
+                &rcgen::PKCS_RSA_SHA256,
+                bits,
+            )
+            .unwrap();
+            let cert =
+                rcgen::CertificateParams::new(vec!["localhost".into()])
+                    .unwrap()
+                    .self_signed(&key)
+                    .unwrap();
+            let der = CertificateDer::from(cert.der().to_vec());
+            assert_eq!(leaf_key_below_floor(&der).as_deref(), want);
+        }
+    }
+
+    #[test]
+    fn leaf_key_below_floor_ignores_garbage() {
+        let der = CertificateDer::from(b"not a certificate".to_vec());
+        assert_eq!(leaf_key_below_floor(&der), None);
+    }
+
     /// A CNSA provider loads no key outside its profile, and says so
     /// when the config is built rather than at the first handshake.
     #[test]
     fn cnsa_profiles_refuse_a_p256_key() {
-        let pair = build_self_signed_pair(CryptoProfile::Default).unwrap();
+        let pair = self_signed_with(&rcgen::PKCS_ECDSA_P256_SHA256);
         for profile in [CryptoProfile::Cnsa, CryptoProfile::Cnsa2] {
             let built = make_rustls_server_config(
                 &pair,
