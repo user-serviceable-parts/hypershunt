@@ -144,16 +144,19 @@ needed:
 
 | Path | Contents |
 |---|---|
-| `acme/account-key.pem` | The ACME account key (mode 0600).  One per server; it is registered with each ACME directory the configuration uses. |
+| `acme/account-p384.pem` | The ACME account key, a P-384 key (mode 0600).  One per server; it is registered with each ACME directory the configuration uses. |
 | `certs/<name>/` | Issued certificate and key per [`tls "acme"`](#tls-acme) slot (see [`name`](#name-acme)). |
 | `ocsp/` | Cached OCSP staples. |
 | `jwt/es384-key.pem` | ES384 (P-384) signing key for [`auth "jwt"`](#auth-jwt) cookies. |
 
-Releases before the `acme/` layout stored the account as
-`acme_account.json` at the top level.  On first start the key is
-copied out of that file into `acme/account-key.pem`; the old file is
-left in place and can be removed once you no longer need to roll
-back.
+Releases up to 1.6 kept a P-256 account key, at
+`acme/account-key.pem` or, earlier still, inside `acme_account.json`
+at the top level.  Neither is read any more.  The first certificate
+issued after upgrading generates the P-384 key and registers it,
+which makes it a new account at the CA: certificates already issued
+are unaffected, and the old account is simply no longer used.  The
+old files are left in place and can be removed once you no longer
+need to roll back.
 
 ```kdl
 server state-dir="/var/lib/hypershunt"
@@ -2067,6 +2070,12 @@ private CAs that speak ACME (e.g. step-ca, smallstep).  Different
 certificates may name different directories; the single account key
 under [`state-dir`](#state-dir) is registered with each one the
 first time a certificate there is issued.
+
+The URL must be `https://`.  The directory's own certificate is
+checked against the bundled Mozilla roots and the host's trust
+store together, so a private CA is trusted by installing its root
+certificate on the host the usual way (for example
+`update-ca-certificates`).  The CA must accept ES384 account keys.
 
 **Default:** `https://acme-v02.api.letsencrypt.org/directory`.
 

@@ -12,6 +12,7 @@
 
 pub mod acme;
 pub mod acme_account;
+pub mod acme_client;
 pub mod acme_alpn;
 pub mod mtls;
 pub mod ocsp;

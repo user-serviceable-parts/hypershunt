@@ -105,8 +105,8 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    // The third-party clients still on rustls 0.23 (instant-acme,
-    // ldap3, reqwest) take the process default provider, and with
+    // The third-party clients still on rustls 0.23 (ldap3, reqwest)
+    // take the process default provider, and with
     // two 0.23 providers in the tree there is none unless one is
     // installed.  hypershunt's own TLS does not use it: listeners
     // and upstream connections are on rustls 0.24, with a provider

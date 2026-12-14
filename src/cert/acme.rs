@@ -15,9 +15,8 @@ use anyhow::{Context, bail};
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use crate::cert::acme_account::AccountStore;
-use instant_acme::{
-    AuthorizationStatus, ChallengeType, Identifier, LetsEncrypt, NewOrder,
-    OrderStatus, RetryPolicy,
+use crate::cert::acme_client::{
+    self, LETS_ENCRYPT_PRODUCTION, LETS_ENCRYPT_STAGING, Status,
 };
 use rcgen::{CertificateParams, DistinguishedName};
 use std::collections::HashMap;
@@ -103,9 +102,9 @@ impl AcmeConfig {
         }
         let env_staging = std::env::var("HYPERSHUNT_ACME_STAGING").is_ok();
         if self.staging || env_staging {
-            LetsEncrypt::Staging.url()
+            LETS_ENCRYPT_STAGING
         } else {
-            LetsEncrypt::Production.url()
+            LETS_ENCRYPT_PRODUCTION
         }
     }
 
@@ -698,12 +697,11 @@ async fn atomic_write_cert_dir(
     Ok(())
 }
 
-// -- Real ACME provisioner (instant-acme / Let's Encrypt) ---------
+// -- Real ACME provisioner ---------------------------------------
 
 /// Trim a leading `*.` so DNS-01 publishes the TXT record under the
-/// base domain.  RFC 8555 §7.1.3: a wildcard order's identifier is
-/// reported as `example.com` (no `*.`), but instant-acme surfaces it
-/// as the literal `*.example.com`; either way the TXT record goes on
+/// base domain.  The client reports a wildcard authorization as the
+/// literal `*.example.com`; the TXT record goes on
 /// `_acme-challenge.example.com`.
 fn trim_wildcard(domain: &str) -> &str {
     domain.strip_prefix("*.").unwrap_or(domain)
@@ -787,13 +785,8 @@ impl Provisioner for RealProvisioner {
             .account(&self.server_url, self.email.as_deref())
             .await?;
 
-        let identifiers: Vec<Identifier> =
-            domains.iter().map(|d| Identifier::Dns(d.clone())).collect();
-
-        let mut new_order = NewOrder::new(&identifiers);
         if let Some(profile) = self.profile.as_deref() {
-            let advertised: Vec<&str> =
-                account.profiles().map(|p| p.name).collect();
+            let advertised = account.profiles();
             if advertised.is_empty() {
                 bail!(
                     "profile {profile:?} requested but the CA does not \
@@ -809,10 +802,9 @@ impl Provisioner for RealProvisioner {
             }
             tracing::info!(target: TARGET, profile,
                 "requesting ACME certificate profile");
-            new_order = new_order.profile(profile);
         }
         let mut order = account
-            .new_order(&new_order)
+            .new_order(domains, self.profile.as_deref())
             .await
             .context("creating ACME order")?;
 
@@ -821,29 +813,27 @@ impl Provisioner for RealProvisioner {
         // type is captured in `cleanup` so we can tear everything
         // down regardless of how validation ended.
         let mut cleanup = ChallengeCleanup::default();
-        let mut authzs = order.authorizations();
-        while let Some(result) = authzs.next().await {
-            let mut authz = result.context("fetching authorization")?;
-            if authz.status == AuthorizationStatus::Valid {
+        for authz_url in order.authorizations.clone() {
+            let authz = account
+                .authorization(&authz_url)
+                .await
+                .context("fetching authorization")?;
+            if authz.status == Status::Valid {
                 continue;
             }
-            let domain = authz.identifier().to_string();
+            let domain = authz.domain.clone();
             let acme_type = match self.challenge {
-                crate::config::ChallengeKind::Http01 => ChallengeType::Http01,
-                crate::config::ChallengeKind::Dns01 => ChallengeType::Dns01,
-                crate::config::ChallengeKind::TlsAlpn01 => {
-                    ChallengeType::TlsAlpn01
-                }
+                crate::config::ChallengeKind::Http01 => "http-01",
+                crate::config::ChallengeKind::Dns01 => "dns-01",
+                crate::config::ChallengeKind::TlsAlpn01 => "tls-alpn-01",
             };
-            let acme_type_name = format!("{acme_type:?}");
-            let mut challenge =
-                authz.challenge(acme_type).with_context(|| {
-                    format!(
-                        "no {acme_type_name} challenge for '{domain}' \
-                         (CA may not offer this type)"
-                    )
-                })?;
-            let key_auth = challenge.key_authorization();
+            let challenge = authz.challenge(acme_type).with_context(|| {
+                format!(
+                    "no {acme_type} challenge for '{domain}' \
+                     (CA may not offer this type)"
+                )
+            })?;
+            let key_auth = account.key_authorization(&challenge.token);
             match self.challenge {
                 crate::config::ChallengeKind::Http01 => {
                     let token = challenge.token.clone();
@@ -890,8 +880,8 @@ impl Provisioner for RealProvisioner {
                     cleanup.alpn_snis.push((store.clone(), domain));
                 }
             }
-            challenge
-                .set_ready()
+            account
+                .challenge_ready(challenge)
                 .await
                 .context("setting challenge ready")?;
         }
@@ -911,10 +901,13 @@ impl Provisioner for RealProvisioner {
         // Poll until the order is Ready or Invalid.
         loop {
             tokio::time::sleep(Duration::from_secs(5)).await;
-            let state = order.refresh().await.context("polling order")?;
-            match state.status {
-                OrderStatus::Ready => break,
-                OrderStatus::Invalid => {
+            account
+                .refresh(&mut order)
+                .await
+                .context("polling order")?;
+            match order.status {
+                Status::Ready => break,
+                Status::Invalid => {
                     cleanup.run(challenges).await;
                     bail!(
                         "ACME order invalid -- check that the \
@@ -934,8 +927,13 @@ impl Provisioner for RealProvisioner {
         // Generate a key pair of the profile's kind, submit the CSR,
         // and retrieve the cert.
         let (cert_chain_pem, key_pem) =
-            finalize_order(&mut order, domains, self.crypto_profile)
-                .await?;
+            finalize_order(
+                &account,
+                &mut order,
+                domains,
+                self.crypto_profile,
+            )
+            .await?;
 
         Ok((cert_chain_pem, key_pem))
     }
@@ -945,7 +943,8 @@ impl Provisioner for RealProvisioner {
 // Generate a key pair, build a CSR, finalize the order, and return
 // (cert_chain_pem, private_key_pem).
 async fn finalize_order(
-    order: &mut instant_acme::Order,
+    account: &acme_client::Account,
+    order: &mut acme_client::Order,
     domains: &[String],
     crypto_profile: crate::config::CryptoProfile,
 ) -> anyhow::Result<(String, String)> {
@@ -958,15 +957,7 @@ async fn finalize_order(
         .serialize_request(&key_pair)
         .context("serializing CSR")?;
 
-    order
-        .finalize_csr(csr.der())
-        .await
-        .context("finalizing ACME order")?;
-
-    let cert_chain_pem = order
-        .poll_certificate(&RetryPolicy::default())
-        .await
-        .context("fetching certificate")?;
+    let cert_chain_pem = account.finalize(order, csr.der()).await?;
 
     Ok((cert_chain_pem, key_pair.serialize_pem()))
 }
@@ -1304,7 +1295,7 @@ mod tests {
             profile: None,
             renew_before: None,
         };
-        assert_eq!(cfg.acme_server_url(), LetsEncrypt::Production.url());
+        assert_eq!(cfg.acme_server_url(), LETS_ENCRYPT_PRODUCTION);
     }
 
     #[test]
@@ -1323,7 +1314,7 @@ mod tests {
             profile: None,
             renew_before: None,
         };
-        assert_eq!(cfg.acme_server_url(), LetsEncrypt::Staging.url());
+        assert_eq!(cfg.acme_server_url(), LETS_ENCRYPT_STAGING);
     }
 
     #[test]
@@ -1391,6 +1382,118 @@ mod tests {
 
         let mgr = test_manager(dir.path(), Arc::new(MockProvisioner::new()));
         assert!(!mgr.cert_needs_renewal());
+    }
+
+    // -- RealProvisioner against an in-memory CA ------------------
+
+    fn real_provisioner(
+        dir: &std::path::Path,
+        ca: Arc<crate::cert::acme_client::testca::TestCa>,
+        profile: Option<&str>,
+    ) -> RealProvisioner {
+        RealProvisioner {
+            server_url: crate::cert::acme_client::testca::DIRECTORY.into(),
+            email: Some("ops@example.com".into()),
+            accounts: Arc::new(AccountStore::with_transport(dir, ca)),
+            challenge: crate::config::ChallengeKind::Http01,
+            dns_provider: None,
+            alpn_store: None,
+            profile: profile.map(str::to_owned),
+            crypto_profile: crate::config::CryptoProfile::Default,
+        }
+    }
+
+    // The order loop sleeps between polls; a paused clock skips it.
+    #[tokio::test(start_paused = true)]
+    async fn provision_issues_on_p384_account_and_certificate_keys() {
+        use crate::cert::acme_client::testca::TestCa;
+        use x509_parser::prelude::FromDer as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let domains = ["a.example".to_owned(), "b.example".to_owned()];
+        let (chain, _) = make_cert_pem(&domains, 90);
+        let ca = Arc::new(TestCa::new().with_chain(chain.clone()));
+        let challenges: ChallengeMap = Arc::new(Mutex::new(HashMap::new()));
+
+        let (got_chain, key_pem) = real_provisioner(dir.path(), ca.clone(), None)
+            .provision(&domains, &challenges)
+            .await
+            .unwrap();
+
+        assert_eq!(got_chain, chain);
+        assert_eq!(ca.account_count(), 1);
+        assert_eq!(ca.contacts(), ["mailto:ops@example.com"]);
+        // HTTP-01 responses were published and then withdrawn.
+        assert_eq!(ca.tokens().len(), 2);
+        assert!(challenges.lock().unwrap().is_empty());
+
+        // The CSR the CA received is for these names, on the P-384
+        // key that came back.
+        let csrs = ca.csrs();
+        let (_, csr) =
+            x509_parser::certification_request::X509CertificationRequest::
+                from_der(&csrs[0])
+            .unwrap();
+        let spki = &csr.certification_request_info.subject_pki;
+        let x509_parser::public_key::PublicKey::EC(point) =
+            spki.parsed().unwrap()
+        else {
+            panic!("CSR key is not EC");
+        };
+        assert_eq!(point.key_size(), 384);
+        let key = rcgen::KeyPair::from_pem(&key_pem).unwrap();
+        assert_eq!(key.algorithm(), &rcgen::PKCS_ECDSA_P384_SHA384);
+        assert_eq!(
+            key.public_key_raw(),
+            spki.subject_public_key.data.as_ref()
+        );
+
+        // And the account key on disk is the new P-384 file.
+        assert!(dir.path().join("acme/account-p384.pem").exists());
+        assert!(!dir.path().join("acme/account-key.pem").exists());
+    }
+
+    #[tokio::test]
+    async fn provision_rejects_a_profile_the_ca_does_not_offer() {
+        use crate::cert::acme_client::testca::TestCa;
+        let dir = tempfile::tempdir().unwrap();
+        let challenges: ChallengeMap = Arc::new(Mutex::new(HashMap::new()));
+        let domains = ["a.example".to_owned()];
+
+        let ca = Arc::new(TestCa::new().with_profiles(&["classic"]));
+        let err = real_provisioner(dir.path(), ca, Some("tlsserver"))
+            .provision(&domains, &challenges)
+            .await
+            .err()
+            .unwrap();
+        let text = format!("{err:#}");
+        assert!(text.contains("advertised profiles: classic"), "{text}");
+
+        let none = Arc::new(TestCa::new());
+        let err = real_provisioner(dir.path(), none, Some("classic"))
+            .provision(&domains, &challenges)
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            format!("{err:#}").contains("does not advertise"),
+            "{err:#}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn provision_cleans_up_when_validation_fails() {
+        use crate::cert::acme_client::testca::TestCa;
+        let dir = tempfile::tempdir().unwrap();
+        let challenges: ChallengeMap = Arc::new(Mutex::new(HashMap::new()));
+        let ca = Arc::new(TestCa::new().rejecting_challenges());
+        let err = real_provisioner(dir.path(), ca, None)
+            .provision(&["a.example".to_owned()], &challenges)
+            .await
+            .err()
+            .unwrap();
+        assert!(format!("{err:#}").contains("order invalid"), "{err:#}");
+        assert!(challenges.lock().unwrap().is_empty());
     }
 
     // -- weak-key reissue -----------------------------------------
