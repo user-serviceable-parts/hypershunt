@@ -665,8 +665,8 @@ server {
   [`tls "files"`](reference.md#tls-files).
 - `"cnsa"` is CNSA 2.0 with CNSA 1.0 behind it: it adds P-384,
   ECDSA on P-384, RSA of 3072 or 4096 bits, and TLS 1.2 with
-  AES-256-GCM.  It works with ACME, which then requests a P-384
-  certificate.
+  AES-256-GCM.  It works with ACME, whose certificates are on
+  P-384 keys under every profile.
 
 A strict profile refuses every client outside it, so a public
 site usually keeps the default and puts the strict profile on the

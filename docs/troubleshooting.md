@@ -53,7 +53,8 @@ Three things must hold: the [`state-dir`](glossary.md#state-dir) must be
 **writable** (certs are persisted there), the CA must be able to reach
 this server on **port 80** for the [HTTP-01](glossary.md#http-01)
 challenge (or 443 for TLS-ALPN-01), and the domain's DNS must point
-here.  While issuance fails hypershunt serves a self-signed cert and
+here.  While issuance fails hypershunt keeps serving the certificate
+it has, or a self-signed one when it has none that is still valid, and
 retries hourly — check the logs for the ACME error text.  See
 [HTTPS / TLS termination](guide.md#https--tls-termination).
 
@@ -65,6 +66,21 @@ retries hourly — check the logs for the ACME error text.  See
 
 Point the ACME directory at the **staging** CA while iterating; staging
 certs aren't publicly trusted but exercise the same flow.
+
+### Log says a certificate key is below the minimum
+
+```
+WARN certificate key is below the P-384 / RSA-3072 minimum;
+     replace the certificate cert=/etc/pki/site.pem key=ECDSA P-256
+```
+
+A [`tls "files"`](reference.md#tls-files) certificate has a key
+smaller than P-384 or RSA 3072.  It is still served, but browsers
+are withdrawing support for such keys.  Have your CA issue a
+certificate for a P-384 (or RSA 3072 or larger) key and point
+`cert=` / `key=` at it.  Certificates from
+[`tls "acme"`](reference.md#tls-acme) need no action: one on a
+smaller key is reissued automatically at the next start.
 
 ### Browser shows "not secure" / self-signed warning
 

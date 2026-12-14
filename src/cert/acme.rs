@@ -281,14 +281,37 @@ impl AcmeManager {
     // Ensure a valid cert exists; acquire if missing or near expiry.
     pub async fn ensure_valid_cert(&self) -> anyhow::Result<TlsAcceptor> {
         if self.cert_needs_renewal() {
-            tracing::info!(target: TARGET,
-                domains = ?self.config.domains,
-                "acquiring ACME certificate"
-            );
+            match self.weak_key() {
+                Some(key) => tracing::info!(target: TARGET,
+                    domains = ?self.config.domains,
+                    key = %key,
+                    "reissuing ACME certificate: key is below the \
+                     P-384 minimum"
+                ),
+                None => tracing::info!(target: TARGET,
+                    domains = ?self.config.domains,
+                    "acquiring ACME certificate"
+                ),
+            }
             match self.acquire_cert().await {
                 Ok(()) => self.count(|m| &m.acme_issuances_total),
                 Err(e) => {
                     self.count(|m| &m.acme_issuance_failures_total);
+                    // A certificate that is still good beats the
+                    // caller's self-signed fallback.  The renewal
+                    // loop keeps trying: `time_until_renewal` is at
+                    // its floor for as long as this one needs
+                    // replacing.
+                    if let Some(acc) = self.unexpired_acceptor() {
+                        tracing::warn!(target: TARGET,
+                            domains = ?self.config.domains,
+                            "ACME certificate acquisition failed: \
+                             {e:#}; keeping the current certificate \
+                             and retrying"
+                        );
+                        self.publish_cert_state();
+                        return Ok(acc);
+                    }
                     return Err(e).context("ACME certificate acquisition");
                 }
             }
@@ -430,7 +453,32 @@ impl AcmeManager {
         }
     }
 
-    // True if no cert exists or it is inside its renewal window.
+    // The stored certificate's key kind when it is under the floor
+    // for keys hypershunt holds, e.g. the P-256 key every release
+    // before the P-384 default requested.  Such a certificate is
+    // replaced at once rather than at its renewal window.
+    fn weak_key(&self) -> Option<String> {
+        let pem = std::fs::read(self.cert_dir().join("cert.pem")).ok()?;
+        weak_key_in_pem(&pem)
+    }
+
+    // An acceptor on the stored certificate, if there is one that
+    // loads under this listener's options and has not expired.
+    fn unexpired_acceptor(&self) -> Option<TlsAcceptor> {
+        let pem = std::fs::read(self.cert_dir().join("cert.pem")).ok()?;
+        let expiry = cert_expiry_timestamp(&pem).ok()?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        if expiry <= now {
+            return None;
+        }
+        self.build_acceptor().ok()
+    }
+
+    // True if no cert exists, it is inside its renewal window, or its
+    // key is under the floor.
     pub(crate) fn cert_needs_renewal(&self) -> bool {
         let cert_path = self.cert_dir().join("cert.pem");
         if !cert_path.exists() {
@@ -439,6 +487,9 @@ impl AcmeManager {
         let Ok(pem) = std::fs::read(cert_path) else {
             return true;
         };
+        if weak_key_in_pem(&pem).is_some() {
+            return true;
+        }
         match cert_expiry_timestamp(&pem) {
             Ok(expiry) => {
                 let now = std::time::SystemTime::now()
@@ -461,6 +512,11 @@ impl AcmeManager {
         let Ok(expiry) = cert_expiry_timestamp(&pem) else {
             return Duration::from_secs(60);
         };
+        // Still on a weak key means the reissue at startup failed;
+        // do not wait for the renewal window to try again.
+        if weak_key_in_pem(&pem).is_some() {
+            return Duration::from_secs(60);
+        }
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -928,6 +984,16 @@ pub(crate) fn cert_expiry_timestamp(pem: &[u8]) -> anyhow::Result<i64> {
     Ok(cert.validity().not_after.timestamp())
 }
 
+// The key kind of the first cert in a PEM chain when it is under the
+// floor (see `tls::leaf_key_below_floor`); None when it is not, or
+// when the PEM does not parse -- expiry parsing reports that case.
+fn weak_key_in_pem(pem: &[u8]) -> Option<String> {
+    use rustls::pki_types::CertificateDer;
+    use rustls::pki_types::pem::PemObject as _;
+    let leaf = CertificateDer::from_pem_slice(pem).ok()?;
+    tls::leaf_key_below_floor(&leaf)
+}
+
 // Read the notBefore timestamp from the first cert in a PEM chain.
 fn cert_not_before_timestamp(pem: &[u8]) -> anyhow::Result<i64> {
     use x509_parser::prelude::*;
@@ -1045,6 +1111,26 @@ mod tests {
         validity_days: i64,
         remaining_days: i64,
     ) -> (String, String) {
+        make_cert_pem_with(
+            domains,
+            validity_days,
+            remaining_days,
+            &rcgen::PKCS_ECDSA_P384_SHA384,
+        )
+    }
+
+    // A 90-day cert with `days` remaining on a P-256 key, as issued
+    // by releases before the P-384 default.
+    fn make_p256_cert_pem(domains: &[String], days: i64) -> (String, String) {
+        make_cert_pem_with(domains, 90, days, &rcgen::PKCS_ECDSA_P256_SHA256)
+    }
+
+    fn make_cert_pem_with(
+        domains: &[String],
+        validity_days: i64,
+        remaining_days: i64,
+        alg: &'static rcgen::SignatureAlgorithm,
+    ) -> (String, String) {
         use time::{Duration, OffsetDateTime};
 
         let now = OffsetDateTime::now_utc();
@@ -1056,9 +1142,38 @@ mod tests {
             .min(now - Duration::minutes(1));
         params.not_after = now + Duration::days(remaining_days);
         params.distinguished_name = DistinguishedName::new();
-        let key = rcgen::KeyPair::generate().unwrap();
+        let key = rcgen::KeyPair::generate_for(alg).unwrap();
         let cert = params.self_signed(&key).unwrap();
         (cert.pem(), key.serialize_pem())
+    }
+
+    // A provisioner whose CA is unreachable.
+    struct FailingProvisioner;
+
+    #[async_trait]
+    impl Provisioner for FailingProvisioner {
+        async fn provision(
+            &self,
+            _domains: &[String],
+            _challenges: &ChallengeMap,
+        ) -> anyhow::Result<(String, String)> {
+            bail!("CA unreachable")
+        }
+    }
+
+    // Store `pair` as the manager's current certificate.
+    fn store_cert(dir: &std::path::Path, pair: &(String, String)) {
+        let cert_dir = dir.join("certs").join("example.com");
+        std::fs::create_dir_all(&cert_dir).unwrap();
+        std::fs::write(cert_dir.join("cert.pem"), &pair.0).unwrap();
+        std::fs::write(cert_dir.join("key.pem"), &pair.1).unwrap();
+    }
+
+    fn stored_cert(dir: &std::path::Path) -> String {
+        std::fs::read_to_string(
+            dir.join("certs").join("example.com").join("cert.pem"),
+        )
+        .unwrap()
     }
 
     fn install_provider() {
@@ -1276,6 +1391,87 @@ mod tests {
 
         let mgr = test_manager(dir.path(), Arc::new(MockProvisioner::new()));
         assert!(!mgr.cert_needs_renewal());
+    }
+
+    // -- weak-key reissue -----------------------------------------
+
+    #[test]
+    fn weak_key_in_pem_names_p256_only() {
+        let domains = ["example.com".to_owned()];
+        let (p256, _) = make_p256_cert_pem(&domains, 60);
+        let (p384, _) = make_cert_pem(&domains, 60);
+        assert_eq!(
+            weak_key_in_pem(p256.as_bytes()).as_deref(),
+            Some("ECDSA P-256")
+        );
+        assert_eq!(weak_key_in_pem(p384.as_bytes()), None);
+        assert_eq!(weak_key_in_pem(b"not pem"), None);
+    }
+
+    #[test]
+    fn cert_needs_renewal_when_key_is_p256() {
+        let dir = tempfile::tempdir().unwrap();
+        // Well outside the renewal window: only the key condemns it.
+        store_cert(
+            dir.path(),
+            &make_p256_cert_pem(&["example.com".to_owned()], 80),
+        );
+        let mgr = test_manager(dir.path(), Arc::new(MockProvisioner::new()));
+        assert!(mgr.cert_needs_renewal());
+        assert_eq!(mgr.time_until_renewal(), Duration::from_secs(60));
+    }
+
+    #[tokio::test]
+    async fn ensure_valid_cert_replaces_a_p256_cert() {
+        install_provider();
+        let dir = tempfile::tempdir().unwrap();
+        let old = make_p256_cert_pem(&["example.com".to_owned()], 80);
+        store_cert(dir.path(), &old);
+        let mgr = test_manager(dir.path(), Arc::new(MockProvisioner::new()));
+
+        mgr.ensure_valid_cert().await.unwrap();
+
+        let new = stored_cert(dir.path());
+        assert_ne!(new, old.0);
+        assert_eq!(weak_key_in_pem(new.as_bytes()), None);
+        assert!(!mgr.cert_needs_renewal());
+    }
+
+    #[tokio::test]
+    async fn failed_reissue_keeps_the_current_cert() {
+        install_provider();
+        let dir = tempfile::tempdir().unwrap();
+        let old = make_p256_cert_pem(&["example.com".to_owned()], 80);
+        store_cert(dir.path(), &old);
+        let mgr = test_manager(dir.path(), Arc::new(FailingProvisioner));
+
+        // Ok, not Err: the caller must not swap a good certificate
+        // for its self-signed fallback.
+        mgr.ensure_valid_cert().await.unwrap();
+
+        assert_eq!(stored_cert(dir.path()), old.0);
+        // ...and the loop retries promptly rather than in 50 days.
+        assert_eq!(mgr.time_until_renewal(), Duration::from_secs(60));
+    }
+
+    #[tokio::test]
+    async fn failed_acquisition_with_expired_cert_is_an_error() {
+        install_provider();
+        let dir = tempfile::tempdir().unwrap();
+        store_cert(
+            dir.path(),
+            &make_cert_pem(&["example.com".to_owned()], -1),
+        );
+        let mgr = test_manager(dir.path(), Arc::new(FailingProvisioner));
+        assert!(mgr.ensure_valid_cert().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn failed_acquisition_with_no_cert_is_an_error() {
+        install_provider();
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = test_manager(dir.path(), Arc::new(FailingProvisioner));
+        assert!(mgr.ensure_valid_cert().await.is_err());
     }
 
     // -- time_until_renewal ---------------------------------------
