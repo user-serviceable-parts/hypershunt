@@ -98,8 +98,8 @@ upstreams, run on
 [scytale](https://github.com/user-serviceable-parts/scytale), a
 pure-Rust cryptography library. It is not FIPS validated. Connections
 to upstreams always use the interoperable default, whatever profile
-the listeners use. The ACME, LDAP and OIDC clients are still on the
-previous TLS stack and do not yet offer post-quantum key exchange.
+the listeners use. The LDAP and OIDC clients are still on the previous
+TLS stack and do not yet offer post-quantum key exchange.
 
 ## Features
 
