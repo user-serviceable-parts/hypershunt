@@ -202,52 +202,44 @@ async fn build_cert_source_from_source(
                 .with_cert_state(cert_state.clone())
                 .with_metrics(metrics.clone()),
             );
-            // Try to get an initial cert.  If ACME fails, fall back to
-            // self-signed and keep retrying in the background -- crashing
-            // here causes systemd to restart us rapidly, exhausting Let's
-            // Encrypt rate limits.  The seed CertPair reflects whatever
-            // we actually serve (real cert or fallback) so QUIC listeners
-            // always start with a working endpoint.
-            let (initial_acc, initial_pair, initial_failed) =
-                match mgr.ensure_valid_cert().await {
-                    Ok(acc) => {
-                        // On success the cert is on disk; load the pair.
-                        let mut pair = mgr
+            // Start on what is on disk, or on a self-signed stand-in,
+            // and leave every exchange with the CA to the renewal
+            // task.  Issuing here would deadlock: the CA validates
+            // against listeners that only start once this returns.
+            // The seed CertPair is whatever we actually serve, so
+            // QUIC listeners always start with a working endpoint.
+            let (initial_acc, mut initial_pair, fallback) =
+                match mgr.current_acceptor() {
+                    Some(acc) => {
+                        let pair = mgr
                             .load_cert_pair()
-                            .context("loading initial ACME cert pair")?;
-                        // Attach the ALPN-01 store so the cert
-                        // resolver continues to honour challenge
-                        // certs on subsequent renewals.
-                        pair.alpn_store = alpn_store.clone();
+                            .context("loading stored ACME cert pair")?;
                         (acc, pair, false)
                     }
-                    Err(e) => {
+                    None => {
                         tracing::warn!(
                             domains = ?domains,
-                            retry_secs = retry_interval_secs,
-                            "ACME initial acquisition failed: {e:#}; \
-                             serving self-signed certificate while \
-                             retrying"
+                            "no usable ACME certificate stored; serving \
+                             a self-signed one until the CA issues"
                         );
-                        let (acc, mut pair) = cert::tls::build_acceptor_with_pair_alpn(
-                            &TlsListenerConfig {
-                                cert: TlsConfig::SelfSigned,
-                                options: options.clone(),
-                                mtls: None,
-                                ocsp: Default::default(),
-                            },
-                            tls_defaults,
-                            alpn,
-                        )
-                        .context("building self-signed fallback")?;
-                        // Keep the ALPN store wired into the
-                        // fallback pair so the rustls resolver still
-                        // accepts `acme-tls/1` handshakes while ACME
-                        // retries in the background.
-                        pair.alpn_store = alpn_store.clone();
+                        let (acc, pair) =
+                            cert::tls::build_acceptor_with_pair_alpn(
+                                &TlsListenerConfig {
+                                    cert: TlsConfig::SelfSigned,
+                                    options: options.clone(),
+                                    mtls: None,
+                                    ocsp: Default::default(),
+                                },
+                                tls_defaults,
+                                alpn,
+                            )
+                            .context("building self-signed fallback")?;
                         (acc, pair, true)
                     }
                 };
+            // The rustls resolver answers `acme-tls/1` handshakes
+            // from this store, so it goes with either certificate.
+            initial_pair.alpn_store = alpn_store.clone();
             let acc = Arc::new(ArcSwap::new(Arc::new(initial_acc)));
             let (cert_tx, cert_rx) =
                 tokio::sync::watch::channel(Arc::new(initial_pair));
@@ -266,7 +258,7 @@ async fn build_cert_source_from_source(
                     let cert_tx = cert_tx.clone();
                     async move {
                         let tx = (**cert_tx.load()).clone();
-                        mgr.renewal_loop(acc, tx, initial_failed).await
+                        mgr.renewal_loop(acc, tx, fallback).await
                     }
                 },
             );
@@ -360,8 +352,8 @@ pub(crate) async fn build_cert_registry(
         }
         // Named certs are listener-agnostic, so there is no listener
         // ALPN to forward into a self-signed fallback.  The fallback
-        // path only fires when ACME issuance fails at startup; on
-        // success real cert delivery happens via the watch channel.
+        // path only fires when there is no usable ACME certificate
+        // on disk; the issued one arrives via the watch channel.
         let (cert_source, renewal_handle) = build_cert_source_from_source(
             &def.source,
             &Default::default(),
@@ -399,4 +391,74 @@ pub(crate) fn build_upstream_tls(
         .with_context(|| {
             format!("stream proxy to {}", proxy.upstream)
         })
+}
+
+#[cfg(test)]
+mod acme_startup_tests {
+    use super::*;
+    use crate::cert::acme_client::testca::DIRECTORY;
+    use crate::cert::acme_client::{Method, Reply, Transport};
+    use crate::config::Config;
+
+    /// A CA that accepts the connection and never answers.
+    struct HungCa;
+
+    #[async_trait::async_trait]
+    impl Transport for HungCa {
+        async fn send(&self, _: Method, _: &str) -> anyhow::Result<Reply> {
+            std::future::pending().await
+        }
+    }
+
+    /// Building the registry runs before any listener accepts, so it
+    /// must not depend on the CA: validation needs those listeners.
+    #[tokio::test]
+    async fn registry_does_not_wait_for_the_ca() {
+        crate::test::install_crypto_provider();
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().to_path_buf();
+        let defs = Config::parse(&format!(
+            r#"
+            server state-dir="{}"
+            certificate "c" {{
+                tls "acme" server="{DIRECTORY}" {{ domain "a.example" }}
+            }}
+            listener "tcp://127.0.0.1:0" {{ tls "ref" name="c" }}
+            vhost "a.example" {{ location "/" {{ respond "x" }} }}
+            "#,
+            state_dir.display()
+        ))
+        .unwrap()
+        .certificates;
+        let accounts = Arc::new(
+            cert::acme_account::AccountStore::with_transport(
+                &state_dir,
+                Arc::new(HungCa),
+            ),
+        );
+        let challenges = ChallengeMap::default();
+        let cert_state = cert::state::SharedCertState::default();
+        let metrics = Arc::new(Metrics::new());
+        let (none, no_fps) = (CertRegistry::new(), HashMap::new());
+        let (registry, handles) = tokio::time::timeout(
+            Duration::from_secs(20),
+            build_cert_registry(
+                &defs,
+                &Default::default(),
+                Some(&state_dir),
+                &challenges,
+                &cert_state,
+                &accounts,
+                0o600,
+                &none,
+                &no_fps,
+                &metrics,
+            ),
+        )
+        .await
+        .expect("startup waited for the CA")
+        .unwrap();
+        assert!(registry.contains_key("c"));
+        handles.values().for_each(|h| h.abort());
+    }
 }

@@ -309,9 +309,10 @@ ML-DSA-87.  There is no setting for a smaller key.
 
 - An ACME certificate already in the
   [`state-dir`](#state-dir) on a smaller key (P-256 from an earlier
-  release) is reissued on P-384 at the next start, without waiting
-  for its renewal window.  If that issuance fails the current
-  certificate stays in service and the request is retried.
+  release) is reissued on P-384 right after the next start, without
+  waiting for its renewal window.  The current certificate stays in
+  service until the new one arrives; if the issuance fails it is
+  retried every [`retry-interval`](#retry-interval).
 - A [`tls "files"`](#tls-files) certificate whose key is below
   P-384 or RSA 3072 still loads under `"default"`, with a warning
   in the log at every start and reload.  Replace it; hypershunt

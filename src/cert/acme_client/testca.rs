@@ -66,6 +66,8 @@ pub(crate) struct TestCa {
     chain_pem: String,
     /// Refuse validation: orders go `invalid` instead of `ready`.
     reject_challenges: bool,
+    /// Accept challenge responses and never act on them.
+    never_validate: bool,
 }
 
 impl TestCa {
@@ -77,6 +79,7 @@ impl TestCa {
                         -----END CERTIFICATE-----\n"
                 .to_owned(),
             reject_challenges: false,
+            never_validate: false,
         }
     }
 
@@ -92,6 +95,11 @@ impl TestCa {
 
     pub(crate) fn rejecting_challenges(mut self) -> Self {
         self.reject_challenges = true;
+        self
+    }
+
+    pub(crate) fn never_validating(mut self) -> Self {
+        self.never_validate = true;
         self
     }
 
@@ -331,7 +339,7 @@ impl TestCa {
             let rec = order_mut(st, &order)?;
             if self.reject_challenges {
                 rec.status = "invalid";
-            } else {
+            } else if !self.never_validate {
                 rec.outstanding = rec.outstanding.saturating_sub(1);
                 if rec.outstanding == 0 {
                     rec.status = "ready";

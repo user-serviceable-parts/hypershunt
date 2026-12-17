@@ -509,8 +509,11 @@ A few things to know:
   `/.well-known/acme-challenge/...` automatically.
 - Multiple [`domain`](reference.md#domain) lines stack as SANs on
   one certificate.
-- If the first issuance fails (rate-limit hit, DNS not ready),
-  hypershunt serves a self-signed certificate and retries every
+- Startup never waits for the CA.  Hypershunt serves the stored
+  certificate, or a self-signed one when it has none that is still
+  valid, and swaps in the new one as soon as it is issued.
+- If issuance fails (rate-limit hit, DNS not ready), hypershunt
+  stays on the certificate it has and retries every
   [`retry-interval`](reference.md#retry-interval) seconds (1 hour
   by default).
 
