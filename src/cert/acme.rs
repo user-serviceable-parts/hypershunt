@@ -277,9 +277,53 @@ impl AcmeManager {
         Ok(())
     }
 
-    // Ensure a valid cert exists; acquire if missing or near expiry.
-    pub async fn ensure_valid_cert(&self) -> anyhow::Result<TlsAcceptor> {
-        if self.cert_needs_renewal() {
+    /// An acceptor on the stored certificate, if there is one that
+    /// loads and has not expired -- even one that is due for
+    /// replacement, which is `renewal_loop`'s business.
+    ///
+    /// Never contacts the CA.  Startup calls this before any listener
+    /// accepts, and an HTTP-01 or TLS-ALPN-01 validation needs those
+    /// listeners: waiting here for an issuance would hold the whole
+    /// server down until the CA gave up on it.
+    pub fn current_acceptor(&self) -> Option<TlsAcceptor> {
+        let acceptor = self.unexpired_acceptor()?;
+        self.publish_cert_state();
+        Some(acceptor)
+    }
+
+    // Background task: issue at once if the certificate needs it,
+    // then renew on schedule, or retry after failure.
+    //
+    // `fallback` says the listeners started on a self-signed
+    // certificate because there was no usable one on disk.  The first
+    // attempt then runs whatever the stored files say: they may be
+    // present and unexpired but not loadable.
+    //
+    // The first attempt does not wait for the listeners.  Their
+    // sockets are bound before this task exists, so a validation
+    // request that beats the accept loop sits in the backlog.
+    pub async fn renewal_loop(
+        self: Arc<Self>,
+        acceptor: Arc<ArcSwap<TlsAcceptor>>,
+        cert_tx: tokio::sync::watch::Sender<Arc<tls::CertPair>>,
+        fallback: bool,
+    ) {
+        // Until a certificate has been issued this is an issuance, to
+        // the metrics, and not a renewal.
+        let mut issuing = fallback;
+        let mut sleep = if fallback || self.cert_needs_renewal() {
+            Duration::ZERO
+        } else {
+            self.time_until_renewal()
+        };
+        loop {
+            tracing::info!(target: TARGET,
+                cert = self.config.cert_name(),
+                sleep_secs = sleep.as_secs(),
+                "ACME: next attempt scheduled"
+            );
+            tokio::time::sleep(sleep).await;
+
             match self.weak_key() {
                 Some(key) => tracing::info!(target: TARGET,
                     domains = ?self.config.domains,
@@ -292,123 +336,69 @@ impl AcmeManager {
                     "acquiring ACME certificate"
                 ),
             }
-            match self.acquire_cert().await {
-                Ok(()) => self.count(|m| &m.acme_issuances_total),
-                Err(e) => {
-                    self.count(|m| &m.acme_issuance_failures_total);
-                    // A certificate that is still good beats the
-                    // caller's self-signed fallback.  The renewal
-                    // loop keeps trying: `time_until_renewal` is at
-                    // its floor for as long as this one needs
-                    // replacing.
-                    if let Some(acc) = self.unexpired_acceptor() {
-                        tracing::warn!(target: TARGET,
-                            domains = ?self.config.domains,
-                            "ACME certificate acquisition failed: \
-                             {e:#}; keeping the current certificate \
-                             and retrying"
-                        );
-                        self.publish_cert_state();
-                        return Ok(acc);
-                    }
-                    return Err(e).context("ACME certificate acquisition");
-                }
-            }
-            tracing::info!(target: TARGET,
-                domains = ?self.config.domains,
-                "ACME certificate acquired"
-            );
-        }
-        // Publish expiry info regardless of whether renewal happened.
-        self.publish_cert_state();
-        self.build_acceptor()
-    }
-
-    // Background task: renew on schedule, or retry after failure.
-    //
-    // When initial_failed is true (ACME failed at startup and we are
-    // serving a self-signed fallback), the first sleep uses
-    // retry_interval instead of waiting until near-expiry.  On success
-    // the hot-swapped acceptor replaces the self-signed fallback.
-    pub async fn renewal_loop(
-        self: Arc<Self>,
-        acceptor: Arc<ArcSwap<TlsAcceptor>>,
-        cert_tx: tokio::sync::watch::Sender<Arc<tls::CertPair>>,
-        initial_failed: bool,
-    ) {
-        let mut last_failed = initial_failed;
-        loop {
-            let sleep = if last_failed {
-                self.config.retry_interval
-            } else {
-                self.time_until_renewal()
-            };
-            tracing::info!(target: TARGET,
-                cert = self.config.cert_name(),
-                sleep_secs = sleep.as_secs(),
-                "ACME: next attempt scheduled"
-            );
-            tokio::time::sleep(sleep).await;
-
-            match self.acquire_cert().await {
+            match self.acquire_and_activate(&acceptor, &cert_tx).await {
                 Ok(()) => {
-                    // Load the fresh pair once; reuse for both the TLS
-                    // acceptor (TCP path) and the watch publication
-                    // (QUIC subscribers).  Failing here leaves the old
-                    // cert in place rather than dropping the listener.
-                    match self.load_cert_pair() {
-                        Ok(mut pair) => {
-                            pair.alpn_store = self.alpn_store.clone();
-                            match tls::make_acceptor_from_refs(
-                                &pair.chain, &pair.key, &self.tls_opts,
-                            ) {
-                                Ok(new_acc) => {
-                                    acceptor.store(Arc::new(new_acc));
-                                    // Publish to QUIC subscribers; a
-                                    // send error means no receivers,
-                                    // which is fine.
-                                    let _ = cert_tx.send(Arc::new(pair));
-                                    self.publish_cert_state();
-                                    last_failed = false;
-                                    self.count(|m| &m.acme_renewals_total);
-                                    tracing::info!(target: TARGET,
-                                        cert = self.config.cert_name(),
-                                        "ACME certificate acquired and \
-                                         activated"
-                                    );
-                                }
-                                Err(e) => {
-                                    last_failed = true;
-                                    self.count(
-                                        |m| &m.acme_renewal_failures_total,
-                                    );
-                                    tracing::error!(target: TARGET,
-                                        "failed to build acceptor from \
-                                         renewed ACME cert: {e:#}"
-                                    );
-                                }
-                            }
+                    self.count(|m| {
+                        if issuing {
+                            &m.acme_issuances_total
+                        } else {
+                            &m.acme_renewals_total
                         }
-                        Err(e) => {
-                            last_failed = true;
-                            self.count(|m| &m.acme_renewal_failures_total);
-                            tracing::error!(target: TARGET,
-                                "failed to load ACME cert: {e:#}"
-                            );
-                        }
-                    }
+                    });
+                    issuing = false;
+                    sleep = self.time_until_renewal();
+                    tracing::info!(target: TARGET,
+                        cert = self.config.cert_name(),
+                        "ACME certificate acquired and activated"
+                    );
                 }
                 Err(e) => {
-                    last_failed = true;
-                    self.count(|m| &m.acme_renewal_failures_total);
+                    self.count(|m| {
+                        if issuing {
+                            &m.acme_issuance_failures_total
+                        } else {
+                            &m.acme_renewal_failures_total
+                        }
+                    });
+                    sleep = self.config.retry_interval;
                     tracing::warn!(target: TARGET,
                         cert = self.config.cert_name(),
-                        retry_secs = self.config.retry_interval.as_secs(),
-                        "ACME acquisition failed: {e:#}"
+                        retry_secs = sleep.as_secs(),
+                        "ACME certificate acquisition failed: {e:#}; \
+                         keeping the certificate in service and retrying"
                     );
                 }
             }
         }
+    }
+
+    // Issue a certificate and swap it in.  On any error the one in
+    // service stays there.
+    async fn acquire_and_activate(
+        &self,
+        acceptor: &ArcSwap<TlsAcceptor>,
+        cert_tx: &tokio::sync::watch::Sender<Arc<tls::CertPair>>,
+    ) -> anyhow::Result<()> {
+        self.acquire_cert().await?;
+        // Load the fresh pair once; reuse for both the TLS acceptor
+        // (TCP path) and the watch publication (QUIC subscribers).
+        let mut pair = self
+            .load_cert_pair()
+            .context("loading the new ACME certificate")?;
+        pair.alpn_store = self.alpn_store.clone();
+        let new_acc = tls::make_acceptor_from_refs(
+            &pair.chain,
+            &pair.key,
+            &self.tls_opts,
+        )
+        .context("building an acceptor from the new ACME certificate")?;
+        acceptor.store(Arc::new(new_acc));
+        // send_replace, not send: the value must be updated even when
+        // no listener has subscribed yet, which is possible now that
+        // the first issuance runs alongside startup.
+        cert_tx.send_replace(Arc::new(pair));
+        self.publish_cert_state();
+        Ok(())
     }
 
     // Seconds before expiry at which renewal should start.
@@ -898,31 +888,10 @@ impl Provisioner for RealProvisioner {
             .await;
         }
 
-        // Poll until the order is Ready or Invalid.
-        loop {
-            tokio::time::sleep(Duration::from_secs(5)).await;
-            account
-                .refresh(&mut order)
-                .await
-                .context("polling order")?;
-            match order.status {
-                Status::Ready => break,
-                Status::Invalid => {
-                    cleanup.run(challenges).await;
-                    bail!(
-                        "ACME order invalid -- check that the \
-                         configured challenge type matches the \
-                         deployment (HTTP-01 needs port 80, \
-                         DNS-01 needs working DNS, TLS-ALPN-01 \
-                         needs port 443)"
-                    );
-                }
-                _ => {}
-            }
-        }
-
-        // Tear down challenge state now validation has succeeded.
+        // Tear down challenge state however validation ended.
+        let validated = await_validation(&account, &mut order).await;
         cleanup.run(challenges).await;
+        validated?;
 
         // Generate a key pair of the profile's kind, submit the CSR,
         // and retrieve the cert.
@@ -939,6 +908,43 @@ impl Provisioner for RealProvisioner {
     }
 }
 
+
+// How long to give the CA to validate an order.  It normally takes
+// seconds; an order still pending after this is not going anywhere,
+// and the caller's retry starts a fresh one.
+const VALIDATION_TIMEOUT: Duration = Duration::from_secs(300);
+
+// Poll until the CA has validated the order's challenges.
+async fn await_validation(
+    account: &acme_client::Account,
+    order: &mut acme_client::Order,
+) -> anyhow::Result<()> {
+    let poll = async {
+        loop {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            account.refresh(order).await.context("polling order")?;
+            match order.status {
+                Status::Ready => return Ok(()),
+                Status::Invalid => bail!(
+                    "ACME order invalid -- check that the \
+                     configured challenge type matches the \
+                     deployment (HTTP-01 needs port 80, \
+                     DNS-01 needs working DNS, TLS-ALPN-01 \
+                     needs port 443)"
+                ),
+                _ => {}
+            }
+        }
+    };
+    tokio::time::timeout(VALIDATION_TIMEOUT, poll)
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "the CA did not validate the order within {} seconds",
+                VALIDATION_TIMEOUT.as_secs()
+            )
+        })?
+}
 
 // Generate a key pair, build a CSR, finalize the order, and return
 // (cert_chain_pem, private_key_pem).
@@ -1496,6 +1502,21 @@ mod tests {
         assert!(challenges.lock().unwrap().is_empty());
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn provision_gives_up_on_an_order_that_never_validates() {
+        use crate::cert::acme_client::testca::TestCa;
+        let dir = tempfile::tempdir().unwrap();
+        let challenges: ChallengeMap = Arc::new(Mutex::new(HashMap::new()));
+        let ca = Arc::new(TestCa::new().never_validating());
+        let err = real_provisioner(dir.path(), ca, None)
+            .provision(&["a.example".to_owned()], &challenges)
+            .await
+            .err()
+            .unwrap();
+        assert!(format!("{err:#}").contains("did not validate"), "{err:#}");
+        assert!(challenges.lock().unwrap().is_empty());
+    }
+
     // -- weak-key reissue -----------------------------------------
 
     #[test]
@@ -1524,20 +1545,81 @@ mod tests {
         assert_eq!(mgr.time_until_renewal(), Duration::from_secs(60));
     }
 
+    // Run the renewal loop on `mgr` until it publishes a certificate.
+    // The first attempt must be immediate: the bound is far below the
+    // 60 s floor any scheduled attempt would wait.
+    async fn first_issue(mgr: AcmeManager, fallback: bool) {
+        let seed =
+            tls::build_self_signed_pair(Default::default()).unwrap();
+        let acc = tls::make_acceptor_from_refs(
+            &seed.chain,
+            &seed.key,
+            &mgr.tls_opts,
+        )
+        .unwrap();
+        let acceptor = Arc::new(ArcSwap::from_pointee(acc));
+        let before = acceptor.load_full();
+        let (tx, mut rx) = tokio::sync::watch::channel(Arc::new(seed));
+        let task = tokio::spawn(Arc::new(mgr).renewal_loop(
+            acceptor.clone(),
+            tx,
+            fallback,
+        ));
+        tokio::time::timeout(Duration::from_secs(20), rx.changed())
+            .await
+            .expect("first attempt was not immediate")
+            .unwrap();
+        task.abort();
+        assert!(!Arc::ptr_eq(&before, &acceptor.load_full()));
+    }
+
     #[tokio::test]
-    async fn ensure_valid_cert_replaces_a_p256_cert() {
+    async fn loop_replaces_a_p256_cert_at_once() {
         install_provider();
         let dir = tempfile::tempdir().unwrap();
         let old = make_p256_cert_pem(&["example.com".to_owned()], 80);
         store_cert(dir.path(), &old);
         let mgr = test_manager(dir.path(), Arc::new(MockProvisioner::new()));
-
-        mgr.ensure_valid_cert().await.unwrap();
+        let metrics = Arc::new(Metrics::new());
+        first_issue(mgr.with_metrics(metrics.clone()), false).await;
 
         let new = stored_cert(dir.path());
         assert_ne!(new, old.0);
         assert_eq!(weak_key_in_pem(new.as_bytes()), None);
+        let n = |c: &std::sync::atomic::AtomicU64| {
+            c.load(std::sync::atomic::Ordering::Relaxed)
+        };
+        assert_eq!(n(&metrics.acme_renewals_total), 1);
+        assert_eq!(n(&metrics.acme_issuances_total), 0);
+    }
+
+    #[tokio::test]
+    async fn loop_issues_at_once_when_nothing_is_stored() {
+        install_provider();
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = test_manager(dir.path(), Arc::new(MockProvisioner::new()));
+        let metrics = Arc::new(Metrics::new());
+        first_issue(mgr.with_metrics(metrics.clone()), true).await;
+        assert!(stored_cert(dir.path()).contains("BEGIN CERTIFICATE"));
+        assert_eq!(
+            metrics
+                .acme_issuances_total
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn loop_issues_at_once_when_the_stored_key_is_unusable() {
+        install_provider();
+        let dir = tempfile::tempdir().unwrap();
+        // A certificate that looks healthy next to a broken key.
+        let (pem, _) = make_cert_pem(&["example.com".to_owned()], 80);
+        store_cert(dir.path(), &(pem, "not a key".to_owned()));
+        let mgr = test_manager(dir.path(), Arc::new(MockProvisioner::new()));
         assert!(!mgr.cert_needs_renewal());
+        assert!(mgr.current_acceptor().is_none());
+        first_issue(mgr, true).await;
     }
 
     #[tokio::test]
@@ -1548,33 +1630,31 @@ mod tests {
         store_cert(dir.path(), &old);
         let mgr = test_manager(dir.path(), Arc::new(FailingProvisioner));
 
-        // Ok, not Err: the caller must not swap a good certificate
-        // for its self-signed fallback.
-        mgr.ensure_valid_cert().await.unwrap();
+        let acc = mgr.current_acceptor().expect("P-256 cert still serves");
+        let acceptor = ArcSwap::from_pointee(acc);
+        let before = acceptor.load_full();
+        let seed = Arc::new(mgr.load_cert_pair().unwrap());
+        let (tx, rx) = tokio::sync::watch::channel(seed);
 
+        assert!(mgr.acquire_and_activate(&acceptor, &tx).await.is_err());
+        assert!(Arc::ptr_eq(&before, &acceptor.load_full()));
+        assert!(!rx.has_changed().unwrap());
         assert_eq!(stored_cert(dir.path()), old.0);
-        // ...and the loop retries promptly rather than in 50 days.
-        assert_eq!(mgr.time_until_renewal(), Duration::from_secs(60));
     }
 
-    #[tokio::test]
-    async fn failed_acquisition_with_expired_cert_is_an_error() {
+    #[test]
+    fn current_acceptor_needs_an_unexpired_cert() {
         install_provider();
-        let dir = tempfile::tempdir().unwrap();
-        store_cert(
-            dir.path(),
-            &make_cert_pem(&["example.com".to_owned()], -1),
-        );
-        let mgr = test_manager(dir.path(), Arc::new(FailingProvisioner));
-        assert!(mgr.ensure_valid_cert().await.is_err());
-    }
-
-    #[tokio::test]
-    async fn failed_acquisition_with_no_cert_is_an_error() {
-        install_provider();
+        let domains = ["example.com".to_owned()];
         let dir = tempfile::tempdir().unwrap();
         let mgr = test_manager(dir.path(), Arc::new(FailingProvisioner));
-        assert!(mgr.ensure_valid_cert().await.is_err());
+        assert!(mgr.current_acceptor().is_none(), "nothing stored");
+        store_cert(dir.path(), &make_cert_pem(&domains, -1));
+        assert!(mgr.current_acceptor().is_none(), "expired");
+        // Due for renewal is not a reason to stop serving it.
+        store_cert(dir.path(), &make_cert_pem(&domains, 15));
+        assert!(mgr.cert_needs_renewal());
+        assert!(mgr.current_acceptor().is_some());
     }
 
     // -- time_until_renewal ---------------------------------------
@@ -1701,14 +1781,13 @@ mod tests {
     // -- Full flow via MockProvisioner ----------------------------
 
     #[tokio::test]
-    async fn ensure_valid_cert_acquires_when_missing() {
+    async fn acquire_cert_writes_cert_and_private_key() {
         install_provider();
         let dir = tempfile::tempdir().unwrap();
         let mgr = test_manager(dir.path(), Arc::new(MockProvisioner::new()));
 
-        // No cert yet -- should acquire
-        let acc = mgr.ensure_valid_cert().await.unwrap();
-        drop(acc); // just verify it doesn't error
+        mgr.acquire_cert().await.unwrap();
+        assert!(mgr.current_acceptor().is_some());
 
         // Files should be written
         let cert_dir = dir.path().join("certs").join("example.com");
@@ -1788,7 +1867,7 @@ mod tests {
         let mgr =
             test_manager(dir.path(), Arc::new(MockProvisioner::new()));
 
-        mgr.ensure_valid_cert().await.unwrap();
+        mgr.acquire_cert().await.unwrap();
 
         let probe = ".hypershunt-acme-probe.example.com";
         assert!(!dir.path().join(probe).exists());
@@ -1797,7 +1876,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn ensure_valid_cert_respects_cert_key_mode() {
+    async fn acquire_cert_respects_cert_key_mode() {
         use std::os::unix::fs::PermissionsExt;
         install_provider();
         let dir = tempfile::tempdir().unwrap();
@@ -1820,7 +1899,7 @@ mod tests {
             TlsOptions::default(),
             Arc::new(MockProvisioner::new()),
         );
-        mgr.ensure_valid_cert().await.unwrap();
+        mgr.acquire_cert().await.unwrap();
         let cert_dir = dir.path().join("certs").join("example.com");
         let mode = std::fs::metadata(cert_dir.join("key.pem"))
             .unwrap()
@@ -1829,66 +1908,29 @@ mod tests {
         assert_eq!(mode & 0o777, 0o640, "key.pem mode should be 0o640");
     }
 
-    #[tokio::test]
-    async fn ensure_valid_cert_skips_acquisition_when_valid() {
+    #[tokio::test(start_paused = true)]
+    async fn loop_leaves_a_healthy_cert_alone() {
         install_provider();
         let dir = tempfile::tempdir().unwrap();
-        let (pem, key) = make_cert_pem(&["example.com".to_owned()], 60);
-        let cert_dir = dir.path().join("certs").join("example.com");
-        std::fs::create_dir_all(&cert_dir).unwrap();
-        std::fs::write(cert_dir.join("cert.pem"), &pem).unwrap();
-        std::fs::write(cert_dir.join("key.pem"), &key).unwrap();
-
-        // Use an expiring-soon provisioner so we can detect if it
-        // gets called (it would overwrite with a short-lived cert).
-        let mgr = test_manager(
+        store_cert(
             dir.path(),
-            Arc::new(MockProvisioner::new()), // valid cert -> not called
+            &make_cert_pem(&["example.com".to_owned()], 60),
         );
-
-        mgr.ensure_valid_cert().await.unwrap();
-
-        // cert.pem should still contain the original 60-day cert
-        let stored = std::fs::read(cert_dir.join("cert.pem")).unwrap();
-        let expiry = cert_expiry_timestamp(&stored).unwrap();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64;
-        assert!(
-            expiry - now > 58 * 24 * 3600,
-            "cert was unexpectedly replaced"
-        );
-    }
-
-    #[tokio::test]
-    async fn ensure_valid_cert_renews_when_expiring_soon() {
-        install_provider();
-        let dir = tempfile::tempdir().unwrap();
-        // Write a cert that expires in 15 days (below 30-day threshold)
-        let (short_pem, short_key) =
-            make_cert_pem(&["example.com".to_owned()], 15);
-        let cert_dir = dir.path().join("certs").join("example.com");
-        std::fs::create_dir_all(&cert_dir).unwrap();
-        std::fs::write(cert_dir.join("cert.pem"), &short_pem).unwrap();
-        std::fs::write(cert_dir.join("key.pem"), &short_key).unwrap();
-
-        // MockProvisioner::new() issues 90-day certs
-        let mgr = test_manager(dir.path(), Arc::new(MockProvisioner::new()));
-
-        mgr.ensure_valid_cert().await.unwrap();
-
-        // cert.pem should now be the newly issued 90-day cert
-        let stored = std::fs::read(cert_dir.join("cert.pem")).unwrap();
-        let expiry = cert_expiry_timestamp(&stored).unwrap();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64;
-        assert!(
-            expiry - now > 85 * 24 * 3600,
-            "cert was not renewed: expiry in {}d",
-            (expiry - now) / 86400
+        let provisioner = Arc::new(CountingProvisioner::new());
+        let mgr = test_manager(dir.path(), provisioner.clone());
+        let acceptor =
+            Arc::new(ArcSwap::from_pointee(mgr.current_acceptor().unwrap()));
+        let (tx, _rx) = tokio::sync::watch::channel(Arc::new(
+            mgr.load_cert_pair().unwrap(),
+        ));
+        let task =
+            tokio::spawn(Arc::new(mgr).renewal_loop(acceptor, tx, false));
+        // A day in, with 30 to go before the window opens.
+        tokio::time::sleep(Duration::from_secs(24 * 3600)).await;
+        task.abort();
+        assert_eq!(
+            provisioner.calls.load(std::sync::atomic::Ordering::SeqCst),
+            0
         );
     }
 
@@ -1995,7 +2037,7 @@ mod tests {
             Arc::new(ChallengeCheckProvisioner),
         );
 
-        mgr.ensure_valid_cert().await.unwrap();
+        mgr.acquire_cert().await.unwrap();
 
         // Map must be clean after acquisition
         assert!(
