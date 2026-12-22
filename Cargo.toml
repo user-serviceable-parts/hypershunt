@@ -124,7 +124,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 clap = { version = "4", features = ["derive"] }
 base64             = "0.22"
 ldap3      = { version = "0.12", default-features = false, features = ["sync", "tls-rustls-aws-lc-rs"] }
-maxminddb  = "0.28"
+maxminddb  = "0.34"
 zeroize    = "1"
 # ES256 signing, SHA-256 and the CSPRNG.  One pure-Rust crate with
 # two dependencies in place of the p256/sha2/rand_core chain.
