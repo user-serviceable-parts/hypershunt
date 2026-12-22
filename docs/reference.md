@@ -361,8 +361,8 @@ QUIC's Initial packets are protected with AES-128-GCM under every
 profile, as RFC 9001 requires; their keys are public by design and
 the handshake they carry negotiates the profile's suite.  The TLS
 library will not run QUIC unless that suite is listed, so the CNSA
-profiles list `TLS_AES_128_GCM_SHA256` last, after AES-256-GCM, and
-a client that offers nothing else is served with it.
+profiles list `TLS_AES_128_GCM_SHA256` internally, but never
+negotiate it: a client that offers nothing else is refused.
 
 **Default:** `"default"`.
 **See also:** [`cipher`](#cipher), [`min-version`](#min-version).

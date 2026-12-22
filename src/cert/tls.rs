@@ -197,11 +197,22 @@ pub fn make_rustls_server_config(
     // Both CNSA documents have a server take CNSA 2.0's group and
     // suite whenever the client offers them, wherever in its list.
     // rustls follows the client's order unless told otherwise.  Only
-    // `cnsa` needs telling: `cnsa2` has one choice, and the default
-    // profile leaves the choice to the client, as it always has.
+    // `cnsa` needs telling about groups: `cnsa2` has one, and the
+    // default profile leaves the choice to the client, as it always
+    // has.
     if opts.crypto_profile == Some(CryptoProfile::Cnsa) {
         config.kx_selector = &PreferServerOrder;
-        config.cipher_suite_selector = &PreferServerOrder;
+    }
+    // The CNSA providers list TLS_AES_128_GCM_SHA256 because rustls
+    // will not run QUIC without it, and neither profile allows it
+    // for traffic.  This selector takes the server's order and never
+    // that suite, so a client offering nothing else is refused.
+    if matches!(
+        opts.crypto_profile,
+        Some(CryptoProfile::Cnsa | CryptoProfile::Cnsa2)
+    ) {
+        config.cipher_suite_selector =
+            &rustls_scytale::ServerOrderWithoutTls13Aes128Gcm;
     }
     Ok(config)
 }
@@ -1262,6 +1273,54 @@ mod tests {
         let (s, c) = handshake(server_cfg, client_cfg).await;
         assert!(s.is_err(), "CNSA 2.0 server accepted a non-CNSA group");
         assert!(c.is_err());
+    }
+
+    /// A provider like the default but with AES-128-GCM as its only
+    /// TLS 1.3 suite and no TLS 1.2.
+    fn aes128_only() -> CryptoProvider {
+        CryptoProvider {
+            tls13_cipher_suites: vec![
+                rustls_scytale::cipher_suite::TLS13_AES_128_GCM_SHA256,
+            ]
+            .into(),
+            tls12_cipher_suites: Vec::new().into(),
+            ..rustls_scytale::DEFAULT_PROVIDER
+        }
+    }
+
+    /// The CNSA providers list AES-128-GCM for QUIC's Initial
+    /// packets; it must not be negotiable for traffic.
+    #[tokio::test]
+    async fn cnsa_profiles_refuse_an_aes128_only_client() {
+        for profile in [CryptoProfile::Cnsa, CryptoProfile::Cnsa2] {
+            let (pair, server_cfg) = server(&profile_opts(profile));
+            let (s, c) =
+                handshake(server_cfg, client(aes128_only(), &pair)).await;
+            assert!(s.is_err(), "{profile} negotiated AES-128-GCM");
+            assert!(c.is_err(), "{profile}");
+        }
+        // The default profile still serves such a client.
+        let (pair, server_cfg) = server(&TlsOptions::default());
+        let (s, c) = handshake(server_cfg, client(aes128_only(), &pair)).await;
+        c.unwrap();
+        assert_eq!(negotiated(&s.unwrap()).1, "TLS13_AES_128_GCM_SHA256");
+    }
+
+    #[tokio::test]
+    async fn quic_cnsa_profiles_refuse_an_aes128_only_client() {
+        for profile in [CryptoProfile::Cnsa, CryptoProfile::Cnsa2] {
+            let err =
+                quic_handshake(&profile_opts(profile), aes128_only(), false)
+                    .await
+                    .err()
+                    .unwrap_or_else(|| {
+                        panic!("{profile} negotiated AES-128-GCM over QUIC")
+                    });
+            assert!(
+                err.contains("cryptographic handshake failed"),
+                "{profile}: {err}"
+            );
+        }
     }
 
     #[tokio::test]
