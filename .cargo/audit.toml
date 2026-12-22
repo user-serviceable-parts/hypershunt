@@ -5,12 +5,13 @@
 [advisories]
 ignore = [
     # Marvin attack on the rsa crate: private-key operations leak key
-    # bits through timing.  No patched release exists.  rsa reaches us
-    # only through openidconnect, which uses it to verify the IdP's
+    # bits through timing.  rsa 0.10.0 fixes it, but rsa reaches us
+    # only through openidconnect, whose latest release (4.1.0) still
+    # requires 0.9.  openidconnect uses it to verify the IdP's
     # RS256/PS256 signatures, a public-key operation outside the leak.
-    # hypershunt holds no RSA private key: its own tokens are ES256 and
+    # hypershunt holds no RSA private key: its own tokens are ES384 and
     # it authenticates to the IdP with a client secret.  The mock IdP in
-    # the test suite does sign with rsa, but that is a dev-dependency.
+    # the test suite signs with scytale, not with rsa.
     # Tracked for removal in issue #105.
     "RUSTSEC-2023-0071",
 ]
