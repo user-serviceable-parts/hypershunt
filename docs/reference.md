@@ -2,7 +2,7 @@
 
 Every directive hypershunt accepts in `hypershunt.kdl`, organised by the
 top-level node it appears under.  This document describes
-**semantics** — what each directive controls, its default, and how
+**semantics** -- what each directive controls, its default, and how
 it interacts with siblings.  For the formal KDL grammar (syntax
 only) see the [grammar](grammar.md).  For walkthrough-style "how do
 I X?" answers see the [configuration guide](guide.md).
@@ -23,17 +23,17 @@ so a value learned in one directive works in all the others.
 
 Syntax inside a template:
 
-- `{name}` — replaced with the variable's value for this request.
-- `{name|fallback}` — the literal `fallback` text is used when the
+- `{name}` -- replaced with the variable's value for this request.
+- `{name|fallback}` -- the literal `fallback` text is used when the
   value is empty (anonymous user, absent header, no GeoIP match,
   no matching arm...).
-- Any other `{...}` token — emitted verbatim.  Braces that are not
+- Any other `{...}` token -- emitted verbatim.  Braces that are not
   variable references (JSON bodies, regex text) pass through
   untouched.  A token that *looks* like a variable reference but
   names no variable logs a "no such variable" warning at config
   load (with a did-you-mean hint), but is never an error.  For a
   literal brace token inside a URL, percent-encode the braces
-  (`%7B`/`%7D`) — the encoded form never enters the template
+  (`%7B`/`%7D`) -- the encoded form never enters the template
   engine, silences the warning, and is the valid URL spelling of a
   brace anyway.
 
@@ -61,8 +61,8 @@ requests even when the location has no access policy; referencing
 `{country}` triggers the GeoIP lookup the same way.
 
 Custom, request-derived variables are defined with the
-[`variable`](#variable) directive — at server, vhost, or location
-scope, inner definitions shadowing outer ones — and referenced with
+[`variable`](#variable) directive -- at server, vhost, or location
+scope, inner definitions shadowing outer ones -- and referenced with
 the same `{name}` syntax.
 
 ### Where templates render
@@ -88,7 +88,7 @@ at authentication time with LDAP escaping.
 The `server` node carries process-wide settings: privilege drop,
 state directory, global TLS defaults, the chosen authentication
 backend, GeoIP, named policies, custom error pages, access logging,
-and reload tuning.  It is optional — a config without a `server`
+and reload tuning.  It is optional -- a config without a `server`
 block runs as the calling user with defaults everywhere.
 
 ```kdl
@@ -162,7 +162,7 @@ need to roll back.
 server state-dir="/var/lib/hypershunt"
 ```
 
-**Default:** none — features that require it refuse to start.
+**Default:** none -- features that require it refuse to start.
 **See also:** [`cert-key-mode`](#cert-key-mode),
 [`tls "acme"`](#tls-acme), [`auth "jwt"`](#auth-jwt).
 
@@ -174,7 +174,7 @@ Skip the `setgroups()` step of the privilege drop.  Useful inside
 containers launched with `podman --group-add keep-groups`, where
 supplementary groups have been deliberately propagated and hypershunt
 should leave them alone.  Outside containers this should remain
-`#false` — the default `setgroups([gid])` is the safer choice.
+`#false` -- the default `setgroups([gid])` is the safer choice.
 
 ```kdl
 server user="hypershunt" inherit-supplementary-groups=#true
@@ -225,7 +225,7 @@ SIGTERM before it stops accepting and drains.  Throughout this window
 readiness paths (e.g. [`/readyz`](#health)) return `503` while the
 server still answers requests, so a load balancer / kubelet
 deregisters this instance *before* new connections start being
-refused — the clean way to drain during a rolling update.  Liveness
+refused -- the clean way to drain during a rolling update.  Liveness
 stays `200`.  `0` stops accepting immediately on SIGTERM (no
 lame-duck).
 
@@ -359,7 +359,10 @@ TCP ones.  QUIC is TLS 1.3 only, so an HTTP/3 listener whose
 `cipher` list names TLS 1.2 suites alone is a configuration error.
 QUIC's Initial packets are protected with AES-128-GCM under every
 profile, as RFC 9001 requires; their keys are public by design and
-the handshake they carry negotiates the profile's suite.
+the handshake they carry negotiates the profile's suite.  The TLS
+library will not run QUIC unless that suite is listed, so the CNSA
+profiles list `TLS_AES_128_GCM_SHA256` last, after AES-256-GCM, and
+a client that offers nothing else is served with it.
 
 **Default:** `"default"`.
 **See also:** [`cipher`](#cipher), [`min-version`](#min-version).
@@ -513,7 +516,7 @@ tls "files" cert="server.pem" key="server.key" {
 **Repeated child** of [`mtls`](#mtls).  Required, at least one.
 
 PEM file containing one or more trust anchors used to verify
-client certificates.  Multiple `ca` children stack — a client
+client certificates.  Multiple `ca` children stack -- a client
 certificate is accepted if any anchor in any file signs it.
 
 ```kdl
@@ -529,7 +532,7 @@ mtls {
 
 `"required"` rejects connections that don't present a valid client
 certificate.  `"optional"` lets unauthenticated connections through
-but still validates a presented certificate — the authenticated
+but still validates a presented certificate -- the authenticated
 identity is then available to policy and the `auth-request`
 handler.
 
@@ -558,7 +561,7 @@ mtls {
 **Property** on [`mtls`](#mtls).  Optional integer.
 
 Seconds between automatic reloads of the [`revocation`](#revocation)
-CRL files.  `0` disables reloading — hypershunt reads them once at
+CRL files.  `0` disables reloading -- hypershunt reads them once at
 startup and never again.
 
 ```kdl
@@ -578,7 +581,7 @@ location that contains a [`basic-auth`](#basic-auth) directive.
 
 The positional argument names the backend kind: `"pam"`,
 `"ldap"`, `"file"`, `"subrequest"`, `"jwt"`, or `"oidc"`.  `"oidc"`
-is never used standalone — it appears as the inner backend of
+is never used standalone -- it appears as the inner backend of
 `auth "jwt" backend="oidc"`.
 
 ```kdl
@@ -608,7 +611,7 @@ server { auth "pam" service="hypershunt" }
 ```
 
 > **Running unprivileged:** hypershunt authenticates *after* dropping to
-> its unprivileged user, so `pam_unix.so` cannot read `/etc/shadow` — and
+> its unprivileged user, so `pam_unix.so` cannot read `/etc/shadow` -- and
 > the shipped systemd unit's `NoNewPrivileges=yes` disables the usual
 > setuid `unix_chkpwd` fallback. Grant the hypershunt user read access to
 > `/etc/shadow` (e.g. add it to the `shadow` group). See
@@ -827,12 +830,12 @@ Per-subrequest timeout (seconds).
 
 Two modes:
 
-- **Standalone** — no `backend=` property.  Validates incoming
+- **Standalone** -- no `backend=` property.  Validates incoming
   ES384 JWTs presented as a `Cookie:` (named by
   [`cookie-name`](#cookie-name)) or `Authorization: Bearer <jwt>`.
   No new tokens are issued; useful when a peer service does the
   issuing and hypershunt just verifies.
-- **Wrapped** — `backend="pam" | "ldap" | "file" | "subrequest"
+- **Wrapped** -- `backend="pam" | "ldap" | "file" | "subrequest"
   | "oidc"`.  Hypershunt runs the inner backend on credential requests,
   issues a fresh JWT cookie on success, and accepts that cookie
   for subsequent requests.  The inner backend's properties live on
@@ -1275,23 +1278,23 @@ file.
 **Child** of [`server`](#server).  Optional.
 
 The built-in Kubernetes-style health endpoints are **served by
-default** — no configuration is required.  This block only *tunes*
+default** -- no configuration is required.  This block only *tunes*
 them: override the paths, or disable them server-wide with
 `enabled=#false`.  They are intercepted before vhost routing so they
 work without a `Host` header and cannot be shadowed by a user
 `location`.  Two classes, both answering `GET`/`HEAD` with a small
 JSON body and `Cache-Control: no-cache, no-store`:
 
-- **liveness** (`/healthz`, `/livez` by default) — always `200`
+- **liveness** (`/healthz`, `/livez` by default) -- always `200`
   (`{"status":"ok","check":"livez"}`) while the process runs.
-- **readiness** (`/readyz` by default) — `200` normally, but `503`
+- **readiness** (`/readyz` by default) -- `200` normally, but `503`
   (`{"status":"draining",...}` + `Retry-After`) once the server is
   gracefully draining (SIGTERM / upgrade hand-off), so a load
   balancer / kubelet deregisters this instance before it goes away.
   See [`lame-duck-timeout`](#lame-duck-timeout) to keep accepting
   during that window.
 
-Liveness never flips to `503` while draining — a draining process is
+Liveness never flips to `503` while draining -- a draining process is
 still alive and must not be restarted.
 
 ```kdl
@@ -1310,7 +1313,7 @@ default; a listener's [`health=`](#health-listener) overrides it per
 listener.  Bare `health` (no properties) is equivalent to `health
 enabled=#true`.
 
-**Default:** `#true` — the endpoints are served even when no `health`
+**Default:** `#true` -- the endpoints are served even when no `health`
 block is present; set `enabled=#false` to turn them off server-wide.
 
 ##### liveness-path / readiness-path
@@ -1346,7 +1349,7 @@ listener "tcp://10.0.0.1:9000"                 // admin: health on
 Defines a *named* policy that can be re-used from any number of
 locations or stream listeners via `apply "<name>"`.  See the
 location-level [`policy`](#policy-location) entry for the
-predicate/action grammar — the body is identical.
+predicate/action grammar -- the body is identical.
 
 ```kdl
 server {
@@ -1412,7 +1415,7 @@ server {
 
 The **match** form derives the value per request, in the style of a
 Rust `match`: render the input template, test each arm's regex in
-declaration order (unanchored search — anchor with `^`/`$` for
+declaration order (unanchored search -- anchor with `^`/`$` for
 whole-value matches), and yield the first matching arm's value.
 The arm's node name is the pattern; `_` is the catch-all and must
 be last.  When nothing matches, the variable renders empty, so a
@@ -1454,7 +1457,7 @@ Notes:
 **Scoping.**  A definition inside a `vhost` applies to every
 location under that vhost; one inside a `location` applies to that
 location only.  Redefining a name in an inner scope **shadows** the
-outer definition there — the innermost definition wins.  Redefining
+outer definition there -- the innermost definition wins.  Redefining
 a name twice in the *same* scope is an error.
 
 Shadowing is **late-bound**: every reference on a route resolves
@@ -1485,7 +1488,7 @@ scope's compiled table and add no per-request cost.
 **Child** of [`server`](#server).  Optional.
 
 Sizes the single in-memory response store shared by every cache-enabled
-location.  Its presence alone does **not** enable caching — locations
+location.  Its presence alone does **not** enable caching -- locations
 opt in with their own [`cache`](#cache-location) block.
 
 ```kdl
@@ -1537,7 +1540,7 @@ Configures the access log.  The positional argument is the format
 non-`tracing` formats to.
 
 `"tracing"` emits structured `INFO`-level events through the
-`tracing` crate — where they go is controlled by
+`tracing` crate -- where they go is controlled by
 `RUST_LOG` and the tracing subscriber set up in `src/main.rs`; the
 `path=` property is ignored.  The other three formats are written
 to the named file (stderr if absent) with `O_APPEND` and a
@@ -1722,7 +1725,7 @@ server {
 The `certificate` node defines a *named* TLS certificate that
 multiple listeners can share with [`tls "ref"`](#tls-ref).
 Required when two or more listeners would otherwise need identical
-[`tls "acme"`](#tls-acme) blocks — a single ACME manager and
+[`tls "acme"`](#tls-acme) blocks -- a single ACME manager and
 renewal loop runs for the shared cert, instead of each listener
 racing on the same on-disk slot.
 
@@ -1758,7 +1761,7 @@ kind is rejected.
 A `listener` accepts connections on one socket address and routes
 them through the protocol stack you wire up.  The positional
 argument is the bind URL (see [bind URL](#bind-url)); everything
-else — TLS, alpn, timeouts, policy, the L4 proxy mode — is
+else -- TLS, alpn, timeouts, policy, the L4 proxy mode -- is
 controlled by properties and children.
 
 The same listener has two **modes**: HTTP mode (when no
@@ -1802,7 +1805,7 @@ listener "unix-stream:/run/hypershunt.sock"
 
 The bind URL also determines what the encryption layer means:
 [`tls`](#tls-listener) selects HTTPS on a byte-stream socket, HTTP/3
-on `udp://`, and — when paired with a `proxy` child — a
+on `udp://`, and -- when paired with a `proxy` child -- a
 DTLS-terminating datagram proxy on `udp://` (reserved).  `tls` is
 rejected on `unix-dgram:` / `unix-seqpacket:` (QUIC/DTLS are
 UDP-only).
@@ -1959,7 +1962,7 @@ Byte-stream (`tcp://`, `unix-stream:`) or `udp://` listeners.
 
 Enables TLS termination.  On a byte-stream listener it serves
 HTTPS; on a `udp://` listener the very same block serves HTTP/3
-(QUIC's encryption layer *is* TLS 1.3) — see
+(QUIC's encryption layer *is* TLS 1.3) -- see
 [tls on udp:// (HTTP/3)](#tls-on-udp-http3).  It is rejected on
 `unix-dgram:` / `unix-seqpacket:` (QUIC is UDP-only).  The
 positional argument names the cert source kind; the rest of the
@@ -2204,7 +2207,7 @@ dns-provider "exec" program="/usr/local/bin/dns-update.sh" {
 **Variant** of [`tls`](#tls-listener) selected by the kind
 `"self-signed"`.  Generates an in-memory self-signed certificate
 on each start; useful only for development and CI.  Accepts no
-kind-specific properties or children — adding `cert=`, `domain=`,
+kind-specific properties or children -- adding `cert=`, `domain=`,
 or similar is a parse error so a misplaced cert path doesn't get
 silently ignored.
 
@@ -2256,8 +2259,8 @@ datagram proxy: the `tls` block supplies the server cert source, the
 `proxy` the datagram backend.  The presence of `proxy` is what
 distinguishes this from plain HTTP/3 (`tls` alone).
 
-DTLS termination is **not yet implemented** — no DTLS-capable crate
-exists in the stack today — so this combination is reserved and
+DTLS termination is **not yet implemented** -- no DTLS-capable crate
+exists in the stack today -- so this combination is reserved and
 startup fails with "not yet implemented".  (On byte-stream listeners
 `tls` + `proxy` is the unrelated, fully-supported TLS-terminating
 stream proxy.)
@@ -2337,7 +2340,7 @@ idle connections.  `0` disables keep-alives.
 **Property** on [`quic-transport`](#quic-transport).  Optional
 boolean.
 
-Allow 0-RTT early data.  Carries replay risk — only enable for
+Allow 0-RTT early data.  Carries replay risk -- only enable for
 endpoints whose handlers are idempotent.
 
 **Default:** `#false`.
@@ -2546,15 +2549,15 @@ Defends against Slowloris-style header drip.
 
 How it applies differs by protocol:
 
-- **HTTP/1.1** — enforced per request: every request's headers must
+- **HTTP/1.1** -- enforced per request: every request's headers must
   arrive within the window.
-- **HTTP/2** — enforced as a per-connection *time-to-first-request*
+- **HTTP/2** -- enforced as a per-connection *time-to-first-request*
   bound: a connection that never completes a request's headers within
   the window is dropped.  Once the first request is dispatched the
   bound is lifted so idle keep-alive between streams is unaffected;
   hyper exposes no per-stream header timeout, so later streams on an
   established connection are not individually bounded.
-- **HTTP/3** — enforced per request header read.  HTTP/3 connections
+- **HTTP/3** -- enforced per request header read.  HTTP/3 connections
   are additionally bounded by the QUIC
   [`max-idle-timeout`](#quic-transport).
 
@@ -2584,7 +2587,7 @@ only.
 
 Same statement grammar as the location-level
 [`policy`](#policy-location), but only the `address` and `country`
-predicates are legal — `authenticated`, `user`, and `group`
+predicates are legal -- `authenticated`, `user`, and `group`
 require an HTTP authentication layer that L4 mode doesn't have.
 
 ```kdl
@@ -2697,7 +2700,7 @@ boolean.
 Treat the positional name as an anchored Perl-compatible regex
 instead of an exact literal.  Regexes are checked in declaration
 order, after all literal vhosts have failed.  Regex vhosts cannot
-participate in per-SNI ALPN selection — they fall back to the
+participate in per-SNI ALPN selection -- they fall back to the
 listener default.
 
 **Default:** `#false`.
@@ -2782,19 +2785,19 @@ location "/admin/" {
 
 Each statement is one of:
 
-- `allow [<predicate>]` — permit the request.
-- `deny [code=<integer>] [<predicate>]` — reject with the given
+- `allow [<predicate>]` -- permit the request.
+- `deny [code=<integer>] [<predicate>]` -- reject with the given
   status (default `403`).
-- `redirect to=<url> [code=<integer>] [<predicate>]` — 30x
+- `redirect to=<url> [code=<integer>] [<predicate>]` -- 30x
   redirect (default `302`).  The URL is a template (see
   [Variables](#variables)), so e.g.
   `to="https://sso.example.com/login?rt={path_and_query}"` works.
-- `apply "<name>"` — splice the rules of a server-level named
+- `apply "<name>"` -- splice the rules of a server-level named
   [`policy`](#policy-server) at this point.  First-match semantics
   continue across the inlined rules.  Cycles are rejected at
   startup.
 
-A statement with no predicate is unconditional — it matches every
+A statement with no predicate is unconditional -- it matches every
 request, useful as a catch-all at the end of a block.
 
 ##### Predicates
@@ -2804,15 +2807,15 @@ nothing at all.
 
 Predicate types:
 
-- `address "<cidr-or-ip>"+` — source IP or CIDR; multiple values
+- `address "<cidr-or-ip>"+` -- source IP or CIDR; multiple values
   are OR-combined.
-- `country "<iso2>"+` — ISO 3166-1 alpha-2 country code; requires
+- `country "<iso2>"+` -- ISO 3166-1 alpha-2 country code; requires
   [`geoip`](#geoip).
-- `user "<name>"+` — authenticated username; requires an
+- `user "<name>"+` -- authenticated username; requires an
   [`auth`](#auth) backend.
-- `group "<name>"+` — authenticated group membership.
-- `authenticated` — any authenticated request.
-- `not <pred-type> <values>*` — negation of the inner predicate.
+- `group "<name>"+` -- authenticated group membership.
+- `authenticated` -- any authenticated request.
+- `not <pred-type> <values>*` -- negation of the inner predicate.
 
 Inline form (one statement, one predicate):
 
@@ -2832,7 +2835,7 @@ allow {
 ```
 
 Auth predicates (`authenticated`, `user`, `group`) automatically
-return `401` for anonymous users — no explicit `deny code=401`
+return `401` for anonymous users -- no explicit `deny code=401`
 needed.  Wrapping them in `not` suppresses the auto-challenge.
 
 #### basic-auth
@@ -2965,7 +2968,7 @@ Window unit.  One of `"second"`, `"minute"`, `"hour"`.
 
 **Property** on [`rate-limit`](#rate-limit).  Optional integer.
 
-Bucket capacity — maximum number of requests that can arrive
+Bucket capacity -- maximum number of requests that can arrive
 back-to-back without being rate-limited, before the steady-state
 [`rate`](#rate) kicks in.
 
@@ -3154,8 +3157,8 @@ location "/assets/" {
 Only `GET` (and `HEAD`, when listed) responses are cacheable, and only
 when the response permits it (no `no-store`/`private`/`no-cache`, no
 `Set-Cookie`, a cacheable status, `Content-Length` within
-[`max-object-size`](#max-object-size), and — for `Authorization`
-requests — an explicit `public`/`s-maxage`).  `Vary` is honoured.
+[`max-object-size`](#max-object-size), and -- for `Authorization`
+requests -- an explicit `public`/`s-maxage`).  `Vary` is honoured.
 
 ##### ttl
 
@@ -3173,7 +3176,7 @@ signal, `ttl` is the lifetime.
 **Property** on [`cache`](#cache-location).  Optional integer (bytes).
 
 Largest response body eligible for caching.  Responses whose
-`Content-Length` exceeds this — or that have no `Content-Length` —
+`Content-Length` exceeds this -- or that have no `Content-Length` --
 stream through uncached.
 
 **Default:** `1048576` (1 MiB).
@@ -3202,7 +3205,7 @@ cache ttl=300 key="{host}{path}"   // ignore the query string
 
 **Property** on [`cache`](#cache-location).  Optional boolean.
 
-When `#true`, honour client **request** `Cache-Control` directives —
+When `#true`, honour client **request** `Cache-Control` directives --
 `no-store`, `no-cache`, `max-age`, `min-fresh`, `max-stale`, and
 `only-if-cached` (see [the guide](guide.md#client-cache-busting)).  When
 `#false` (the default), client directives are ignored so clients cannot
@@ -3266,7 +3269,7 @@ as [`header`](#header-match).
 
 **Child** of [`match`](#match).  One or more positional regex
 patterns matched against the request URI path.  OR within the
-list.  Patterns are evaluated **unanchored** — a pattern matches
+list.  Patterns are evaluated **unanchored** -- a pattern matches
 anywhere in the path unless you write `^...$` yourself.  (Note
 the contrast with regex [`vhost`](#vhost) patterns, which *are*
 anchored automatically.)
@@ -3296,7 +3299,7 @@ location "/old/" {
 **Property** on [`rewrite`](#rewrite).  Required string.
 
 PCRE regex matched against the request URI path.  The regex is
-compiled at parse time — malformed patterns fail config load.
+compiled at parse time -- malformed patterns fail config load.
 
 ##### to
 
@@ -3413,7 +3416,7 @@ Ordered list of candidate filename templates (see
 [Variables](#variables)); the first candidate that exists as a
 regular file is served.  Inside try-files, `{path}` means the
 request path *with the location prefix stripped*, not the raw URI
-path.  When no candidate exists, the response is `404` — the
+path.  When no candidate exists, the response is `404` -- the
 [`index-file`](#index-file) flow is bypassed.  Useful for
 SPA-style fallbacks and per-request file selection.
 
@@ -3434,7 +3437,7 @@ When set and a request resolves to a directory with no matching
 handler emits a `302 Found` to the named URL with
 `Cache-Control: no-store` instead of a `404`.  The URL is a
 template (see [Variables](#variables)).  Requests to non-existent
-paths still produce `404` — only the "directory with no index"
+paths still produce `404` -- only the "directory with no index"
 case is redirected.
 
 The packaged default config uses this to point `/` at `/docs/`
@@ -3519,7 +3522,7 @@ rendered value; within the group the configured
 [`lb-policy`](#lb-policy), weights, and health checks apply
 unchanged.  When the rendered value is empty, names no declared
 group, or every member of the group is unavailable, selection
-falls back to the whole pool — a `group-by` template can never
+falls back to the whole pool -- a `group-by` template can never
 cause a `502` that the pool would not have produced anyway.
 Requires at least one labelled upstream.
 
@@ -3556,13 +3559,13 @@ request URI before forwarding.
 
 Forces a particular wire protocol to the upstream.  One of:
 
-- `"auto"` (default) — the hyper-util client negotiates HTTP/1.1
+- `"auto"` (default) -- the hyper-util client negotiates HTTP/1.1
   vs HTTP/2 via ALPN.
-- `"h2c"` — HTTP/2 prior-knowledge over plaintext.  Requires
+- `"h2c"` -- HTTP/2 prior-knowledge over plaintext.  Requires
   `http://` upstreams.  Applies to ordinary forwarded requests as
   well as to the cross-protocol WebSocket bridge.  A `grpc` block
   implies this, so setting both is redundant.
-- `"h3"` (alias `"http3"`) — HTTP/3 over QUIC.  Requires
+- `"h3"` (alias `"http3"`) -- HTTP/3 over QUIC.  Requires
   `https://` upstreams.
 
 ##### grpc
@@ -3745,12 +3748,12 @@ proxy {
 Selects the load-balancing algorithm.  Single positional argument:
 
 - `"round-robin"` (default)
-- `"least-conn"` — pick the upstream with the fewest in-flight
+- `"least-conn"` -- pick the upstream with the fewest in-flight
   requests.
 - `"random"`
-- `"ip-hash"` — hash the client IP; the same client always lands
+- `"ip-hash"` -- hash the client IP; the same client always lands
   on the same upstream (as long as the pool doesn't change).
-- `"header-hash"` — hash a named request header (the
+- `"header-hash"` -- hash a named request header (the
   `header=<name>` property is required); useful for session
   affinity by `Cookie` or `X-Session-Id`.
 
@@ -3840,7 +3843,7 @@ integer.
 
 Consecutive request failures before the upstream is ejected.
 
-**Default:** `4294967295` (i.e. never — you must opt in).
+**Default:** `4294967295` (i.e. never -- you must opt in).
 
 ###### eject-for
 
@@ -3868,7 +3871,7 @@ retry max=3 {
 ```
 
 When `max > 0`, hypershunt buffers the request body in memory so it
-can be replayed across attempts — bear that in mind for large
+can be replayed across attempts -- bear that in mind for large
 uploads.
 
 ###### max (retry)
@@ -3937,7 +3940,7 @@ location "/whoami"  { respond status=200 body="{client_ip} -> {host}{path}\n" }
 
 ##### status (respond)
 
-**Property** on [`respond`](#respond).  Optional integer (100–599).
+**Property** on [`respond`](#respond).  Optional integer (100-599).
 
 HTTP status code.
 
@@ -3972,7 +3975,7 @@ yields `500`.  File bodies are emitted verbatim (no templating).
 
 `Content-Type` for the response.  **Default:** `text/plain;
 charset=utf-8` when a body is present (no default for an empty body).
-A [`response-headers`](#response-headers) `set "Content-Type" …`
+A [`response-headers`](#response-headers) `set "Content-Type" ...`
 rule overrides it.
 
 #### fastcgi
@@ -4070,7 +4073,7 @@ location "/.hypershunt/status" {
 }
 ```
 
-The status endpoint exposes operational detail — gate it behind
+The status endpoint exposes operational detail -- gate it behind
 a policy in production.
 
 #### metrics
@@ -4097,16 +4100,16 @@ series:
 
 | Series | Type | Labels |
 |---|---|---|
-| `hypershunt_requests_total` / `_active` | counter / gauge | — |
+| `hypershunt_requests_total` / `_active` | counter / gauge | -- |
 | `hypershunt_responses_total` | counter | `code` (class: `2xx`..`5xx`) |
-| `hypershunt_request_duration_seconds` | histogram | — |
+| `hypershunt_request_duration_seconds` | histogram | -- |
 | `hypershunt_vhost_requests_total` | counter | `vhost`, `code` |
 | `hypershunt_vhost_request_duration_seconds` | histogram | `vhost` |
 | `hypershunt_handler_requests_total` | counter | `handler`, `code` |
 | `hypershunt_listener_requests_total`, `_connections_total`, `_connections_active` | counter / gauge | `listener` |
 | `hypershunt_listener_tls_handshakes_total` | counter | `listener`, `result` (`ok`/`error`/`timeout`) |
 | `hypershunt_upstream_requests_total`, `_errors_total`, `_request_duration_seconds`, `_bytes_total`, `_in_flight`, `_healthy`, `_ejected`, `_consecutive_errors`, `_eject_remaining_seconds` | counters / gauges / histogram | `pool`, `upstream` (+`direction`) |
-| `hypershunt_proxy_upstream_duration_seconds`, `_bytes_total`, `_connect_errors_total` | histogram / counters | — (`direction`) |
+| `hypershunt_proxy_upstream_duration_seconds`, `_bytes_total`, `_connect_errors_total` | histogram / counters | -- (`direction`) |
 | `hypershunt_concurrency_limit_rejected_total`, `_queued_total`, `_dry_run_total`, `_in_flight`, `_waiting` | counters / gauges | (none) |
 | plus one series per existing counter group | | TLS, QUIC, cache, rate-limit, compression, streams, datagrams, auth/JWT/OIDC, ACME, OCSP, backends, static, geoip, shutdown, process |
 

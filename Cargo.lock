@@ -1375,7 +1375,7 @@ dependencies = [
  "rcgen",
  "regex",
  "rustls 0.23.46",
- "rustls 0.24.0-dev.3",
+ "rustls 0.24.0-dev.4",
  "rustls-native-certs",
  "rustls-scytale",
  "scytale",
@@ -2877,12 +2877,12 @@ dependencies = [
 
 [[package]]
 name = "rustls"
-version = "0.24.0-dev.3"
+version = "0.24.0-dev.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7378b5d914866a2f4314e852d1d54293aea3f5781f1191841821c63f7ef6af7"
+checksum = "b5e41a73567ecf5fdd2e731b9de03a3b0fafe6dd0890a210f044cb60b3e72fcb"
 dependencies = [
  "rustls-pki-types",
- "rustls-webpki 0.104.0-alpha.8",
+ "rustls-webpki 0.104.0-alpha.9",
  "subtle",
  "zeroize",
 ]
@@ -2911,11 +2911,11 @@ dependencies = [
 
 [[package]]
 name = "rustls-scytale"
-version = "0.11.0-dev.3.1"
+version = "0.11.0-dev.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9438a70ad5d1e73995272a4e70e359a24548daad8df408bb96e7ac661c6a0e5e"
+checksum = "f13a9ee45ead02710055b9f317dc4214aca36e193e8ca5b1305c0d9da51d66ed"
 dependencies = [
- "rustls 0.24.0-dev.3",
+ "rustls 0.24.0-dev.4",
  "rustls-pki-types",
  "scytale",
  "zeroize",
@@ -2935,9 +2935,9 @@ dependencies = [
 
 [[package]]
 name = "rustls-webpki"
-version = "0.104.0-alpha.8"
+version = "0.104.0-alpha.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e4f05eb03bb89c8b88908947d1add6fbe564e58db7b686dbda59691aaec0e450"
+checksum = "8180a98d9218fd7c5164f44184e58de0c77b1843e4393a6ffc537d1a08d49b7c"
 dependencies = [
  "rustls-pki-types",
  "untrusted 0.9.0",
@@ -2996,9 +2996,9 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
 name = "scytale"
-version = "0.11.0"
+version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9534eda37f6fe446f68f276c85323103591bea5935b3ac8a998ff04d3803a1b4"
+checksum = "ac79ffd01c5dccefd5c145d9c07bfc6f8542e2db4496117a56c0f2eed941d416"
 dependencies = [
  "getrandom 0.4.3",
  "zeroize",

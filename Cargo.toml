@@ -68,8 +68,8 @@ bytes              = "1"
 # TLS runs on rustls 0.24 with the scytale provider.  Both are pinned
 # exactly: 0.24 is still a development release and each one may
 # change the provider traits, so the pair moves together.
-rustls             = { version = "=0.24.0-dev.3", default-features = false, features = ["std", "webpki"] }
-rustls-scytale     = "=0.11.0-dev.3.1"
+rustls             = { version = "=0.24.0-dev.4", default-features = false, features = ["std", "webpki"] }
+rustls-scytale     = "=0.11.0-dev.4"
 # rustls 0.23 stays in the tree for the third-party clients that
 # have no 0.24 release yet (ldap3, reqwest).  Named
 # here only so the process default provider those crates expect can
