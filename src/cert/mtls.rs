@@ -82,7 +82,7 @@ pub fn identity_from_connection(
     // Raw public keys are never negotiated (the verifier accepts
     // X.509 only), so an identity that is not a certificate carries
     // nothing to parse.
-    let rustls::crypto::Identity::X509(id) = conn.peer_identity()?.identity()
+    let rustls::crypto::Identity::X509(id) = &conn.peer_identity()?.identity
     else {
         return None;
     };

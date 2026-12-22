@@ -261,7 +261,12 @@ mod skip_verify_impl {
             &self,
             identity: &ServerIdentity<'a, '_>,
         ) -> Result<VerifiedIdentity<'a>, rustls::Error> {
-            Ok(VerifiedIdentity::assertion(identity.identity.clone()))
+            // No expiry: nothing was checked, so there is no
+            // validity period to bound the assertion by.
+            Ok(VerifiedIdentity::assertion(
+                identity.identity.clone(),
+                None,
+            ))
         }
         fn verify_tls12_signature(
             &self,

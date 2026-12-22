@@ -27,8 +27,8 @@ use rustls::error::AlertDescription;
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::quic::{
     ClientHandshake, DirectionalKeys, HeaderProtectionKey, KeyChange,
-    PacketKey, QuicEvent, Secrets, ServerHandshake, Side as QuicSide, Suite,
-    Version,
+    PacketKey, QuicEvent, Secrets, ServerHandshake, Side as QuicSide, Space,
+    Suite, Version,
 };
 use rustls::{ConnectionOutputs, KeyingMaterialExporter, TlsInputBuffer};
 use scytale::aead::{Aead as _, Gcm};
@@ -46,8 +46,9 @@ use zeroize::Zeroize as _;
 ///
 /// RFC 9001 sections 5.2 and 5.8 fix it as AES-128-GCM with SHA-256,
 /// whatever the connection goes on to negotiate, so it is taken by
-/// name rather than looked up in the configured provider: the CNSA
-/// providers do not list it, and must still be able to speak QUIC.
+/// name rather than looked up in the configured provider.  rustls
+/// separately refuses QUIC to a provider that does not list the
+/// suite, which is why the CNSA providers list it, last.
 /// Initial keys are derived from a value on the wire and keep nothing
 /// secret; the handshake inside them is protected by the negotiated
 /// suite.
@@ -232,6 +233,7 @@ impl State {
         &mut self,
         input: &mut Input,
         events: &mut Vec<QuicEvent>,
+        space: Space,
     ) -> Result<(), rustls::Error> {
         match self {
             State::Client(slot) => {
@@ -239,10 +241,10 @@ impl State {
                     slot.take().ok_or(rustls::Error::HandshakeNotComplete)?;
                 let mut next = match current {
                     ClientHandshake::NeedsInput(hs) => {
-                        hs.process(input, events)?
+                        hs.process(input, events, space)?
                     }
                     ClientHandshake::Complete(mut conn) => {
-                        conn.read_hs(input)?;
+                        conn.read_hs(input, space)?;
                         events.extend(conn.events());
                         ClientHandshake::Complete(conn)
                     }
@@ -260,7 +262,7 @@ impl State {
                         }
                         ClientHandshake::NeedsInput(hs) if resume => {
                             resume = false;
-                            hs.process(input, events)?
+                            hs.process(input, events, space)?
                         }
                         other => break *slot = Some(other),
                     };
@@ -276,10 +278,10 @@ impl State {
                     .ok_or(rustls::Error::HandshakeNotComplete)?;
                 let mut next = match current {
                     ServerHandshake::NeedsInput(hs) => {
-                        hs.process(input, events)?
+                        hs.process(input, events, space)?
                     }
                     ServerHandshake::Complete(mut conn) => {
-                        conn.read_hs(input)?;
+                        conn.read_hs(input, space)?;
                         events.extend(conn.events());
                         ServerHandshake::Complete(conn)
                     }
@@ -302,7 +304,7 @@ impl State {
                         }
                         ServerHandshake::NeedsInput(hs) if resume => {
                             resume = false;
-                            hs.process(input, events)?
+                            hs.process(input, events, space)?
                         }
                         other => break *handshake = Some(other),
                     };
@@ -442,6 +444,23 @@ struct TlsSession {
     /// times, through a shared reference.
     exporter: Option<KeyingMaterialExporter>,
     got_handshake_data: bool,
+    /// Whether rustls has produced the handshake keys, which is
+    /// what moves incoming CRYPTO data out of the Initial space.
+    handshake_keys: bool,
+}
+
+/// The packet number space the next CRYPTO data arrives in.
+///
+/// quinn does not say, and rustls needs to know so that it can
+/// refuse a handshake message split across spaces.  It follows from
+/// the handshake: both sides read Initial until the hellos yield
+/// handshake keys, then Handshake up to the peer's Finished.
+fn read_space(handshake_keys: bool, handshaking: bool) -> Space {
+    match (handshaking, handshake_keys) {
+        (false, _) => Space::ApplicationData,
+        (true, true) => Space::Handshake,
+        (true, false) => Space::Initial,
+    }
 }
 
 impl TlsSession {
@@ -460,6 +479,7 @@ impl TlsSession {
             next_secrets: None,
             exporter: None,
             got_handshake_data: false,
+            handshake_keys: false,
         }
     }
 }
@@ -488,7 +508,7 @@ impl crypto::Session for TlsSession {
     /// `Vec<CertificateDer<'static>>`.
     fn peer_identity(&self) -> Option<Box<dyn Any>> {
         let Identity::X509(id) =
-            self.state.outputs()?.peer_identity()?.identity()
+            &self.state.outputs()?.peer_identity()?.identity
         else {
             return None;
         };
@@ -516,11 +536,22 @@ impl crypto::Session for TlsSession {
     fn read_handshake(&mut self, buf: &[u8]) -> Result<bool, TransportError> {
         self.input.extend(buf);
         let mut events = Vec::new();
+        // Fixed for the whole of `buf`: quinn hands over one space's
+        // data per call, and keys derived while reading it only
+        // change the space of what comes after.
+        let space =
+            read_space(self.handshake_keys, self.state.is_handshaking());
         // One call to rustls handles one handshake message; a flight
         // carries several.  Stop when nothing more was consumed.
         loop {
             let before = self.input.len();
-            let step = self.state.read(&mut self.input, &mut events);
+            let step = self.state.read(&mut self.input, &mut events, space);
+            self.handshake_keys |= events.iter().any(|event| {
+                matches!(
+                    event,
+                    QuicEvent::KeyChange(KeyChange::Handshake { .. })
+                )
+            });
             // What was produced before a failure still goes out: it
             // may hold the keys the alert is sent under.
             self.events.extend(events.drain(..));
@@ -1122,8 +1153,8 @@ mod tests {
         assert_eq!(tag.as_ref(), hex("04a265ba2eff4d829058fb3f0f2496ba"));
     }
 
-    /// The Initial suite is fixed by the RFC, not by the profile: a
-    /// CNSA provider, which has no AES-128, can still speak QUIC.
+    /// The Initial suite is fixed by the RFC, not by the profile:
+    /// every profile's provider can speak QUIC.
     #[test]
     fn cnsa_providers_are_usable_for_quic() {
         check_provider(&rustls_scytale::CNSA2_PROVIDER).unwrap();
@@ -1142,6 +1173,13 @@ mod tests {
         assert!(interpret_version(0xff00_001d).is_err());
         // QUIC version 2 has other salts and labels; not offered.
         assert!(interpret_version(0x6b33_43cf).is_err());
+    }
+
+    #[test]
+    fn read_space_follows_the_handshake() {
+        assert_eq!(read_space(false, true), Space::Initial);
+        assert_eq!(read_space(true, true), Space::Handshake);
+        assert_eq!(read_space(true, false), Space::ApplicationData);
     }
 
     #[test]

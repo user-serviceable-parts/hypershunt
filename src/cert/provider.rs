@@ -201,7 +201,15 @@ mod tests {
         let p = build_provider(&opts(Some(CryptoProfile::Cnsa2), None, &[]))
             .unwrap();
         let (tls13, tls12) = suites(&p);
-        assert_eq!(tls13, [CipherSuite::TLS13_AES_256_GCM_SHA384]);
+        // AES-128-GCM is listed last because rustls refuses QUIC to
+        // a provider without the suite that protects Initial packets.
+        assert_eq!(
+            tls13,
+            [
+                CipherSuite::TLS13_AES_256_GCM_SHA384,
+                CipherSuite::TLS13_AES_128_GCM_SHA256,
+            ]
+        );
         assert!(tls12.is_empty());
         assert_eq!(groups(&p), ["MLKEM1024"]);
     }
@@ -211,7 +219,15 @@ mod tests {
         let p = build_provider(&opts(Some(CryptoProfile::Cnsa), None, &[]))
             .unwrap();
         let (tls13, tls12) = suites(&p);
-        assert_eq!(tls13, [CipherSuite::TLS13_AES_256_GCM_SHA384]);
+        // AES-128-GCM is listed last because rustls refuses QUIC to
+        // a provider without the suite that protects Initial packets.
+        assert_eq!(
+            tls13,
+            [
+                CipherSuite::TLS13_AES_256_GCM_SHA384,
+                CipherSuite::TLS13_AES_128_GCM_SHA256,
+            ]
+        );
         assert_eq!(
             tls12,
             [
