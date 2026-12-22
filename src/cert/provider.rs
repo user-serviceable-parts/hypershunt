@@ -203,6 +203,7 @@ mod tests {
         let (tls13, tls12) = suites(&p);
         // AES-128-GCM is listed last because rustls refuses QUIC to
         // a provider without the suite that protects Initial packets.
+        // The listener's suite selector never chooses it.
         assert_eq!(
             tls13,
             [
@@ -221,6 +222,7 @@ mod tests {
         let (tls13, tls12) = suites(&p);
         // AES-128-GCM is listed last because rustls refuses QUIC to
         // a provider without the suite that protects Initial packets.
+        // The listener's suite selector never chooses it.
         assert_eq!(
             tls13,
             [
